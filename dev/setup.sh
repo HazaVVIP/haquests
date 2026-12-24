@@ -1,5 +1,5 @@
 #!/bin/sh
-# setup-miner.sh v1.1.0 - Autonomous Cross-Distro GPU Miner Engine (POSIX sh)
+# setup-miner.sh v1.2.0 - Autonomous Cross-Distro GPU Miner Engine (POSIX sh)
 
 if [ "${_SETUP_MINER_SUBSHELL:-0}" != "1" ]; then
     _is_sourced=0
@@ -30,7 +30,7 @@ set -eu
 
 # [0] Global Configuration & Runtime State
 SCRIPT_NAME="${0##*/}"
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 
 DEFAULT_WALLET="prl1plssdy0svhpyc0zg5sqeeg2q7aup95050c5dn5hvv8qpygewrrrwqfkak9x"
 
@@ -66,13 +66,15 @@ STATE_DISTRO="unknown"
 STATE_PKG_MGR="none"
 STATE_UID="0"
 STATE_USER="root"
+STATE_USER_GROUPS="-"
 STATE_SUDO_INFO="non-root"
 STATE_ARCH="unknown"
 STATE_KERNEL="unknown"
 STATE_INIT_SYS="unknown"
 STATE_OS_NAME="unknown"
 STATE_OS_ID="unknown"
-STATE_ENV_TYPE="Bare-metal / VM"
+STATE_ENV_TYPE="Bare-metal"
+STATE_ENV_IS_VIRT="0"
 STATE_UPTIME_STR="-"
 STATE_LOAD_STR="-"
 STATE_CPU_MODEL="unknown"
@@ -99,16 +101,30 @@ STATE_TOOLS_AVAIL="none"
 STATE_TOOLS_MISS="none"
 STATE_HAS_NVIDIA_PCI="0"
 STATE_HAS_AMD_PCI="0"
+STATE_HAS_AMD_DGPU="0"
+STATE_HAS_AMD_IGPU="0"
 STATE_HAS_INTEL_PCI="0"
+STATE_HAS_INTEL_DGPU="0"
+STATE_HAS_INTEL_IGPU="0"
 STATE_HAS_VIRTUAL_GPU="0"
+STATE_HAS_BMC_DISPLAY="0"
+STATE_HAS_EGPU="0"
+STATE_HAS_TB_DEVICE="0"
+STATE_HAS_VGPU_NVIDIA="0"
 STATE_PCI_GPU_COUNT="0"
 STATE_PCI_GPU_LINES=""
 STATE_LSPCI_LINES=""
 STATE_DEV_NVIDIA_COUNT="0"
+STATE_NVIDIA_RW_COUNT="0"
 STATE_DEV_DRI_RENDER_COUNT="0"
+STATE_RENDER_RW_COUNT="0"
 STATE_DEV_KFD="0"
+STATE_KFD_RW="0"
+STATE_DEV_DXG="0"
 STATE_NVIDIA_SMI_GPUS="0"
 STATE_NVIDIA_DETAIL=""
+STATE_NVIDIA_VIRT_MODE=""
+STATE_NVIDIA_MIG_INFO=""
 STATE_ROCM_DETAIL=""
 STATE_OPENCL_DETAIL=""
 STATE_GPU_SUMMARY="tidak terdeteksi"
@@ -129,7 +145,7 @@ STATE_POOL_STATUS="belum diuji"
 STATE_FULL_WALLET=""
 STATE_WORKER_SAFE=""
 STATE_RUNNER_SCRIPT=""
-STATE_PID_FILE=""
+CFG_PID_FILE=""
 STATE_WATCHDOG_PID_FILE=""
 STATE_WATCHDOG_SCRIPT=""
 STATE_MANIFEST_FILE=""
@@ -139,17 +155,17 @@ STATE_SELFTEST_STATUS="SKIPPED"
 STATE_DEVICE_PROBE_COUNT="0"
 CLEANUP_FILES=""
 
-[ -n "${WALLET:-}" ] && STATE_WALLET_SOURCE="env"
-[ -n "$CFG_WORKER" ]   && STATE_EXPLICIT_WORKER="1"
-[ -n "$CFG_LOG_FILE" ] && STATE_CUSTOM_LOG="1"
-[ -n "$CFG_ERR_LOG" ]  && STATE_CUSTOM_ERR="1"
+if [ -n "${WALLET:-}" ]; then STATE_WALLET_SOURCE="env"; fi
+if [ -n "$CFG_WORKER" ]; then STATE_EXPLICIT_WORKER="1"; fi
+if [ -n "$CFG_LOG_FILE" ]; then STATE_CUSTOM_LOG="1"; fi
+if [ -n "$CFG_ERR_LOG" ]; then STATE_CUSTOM_ERR="1"; fi
 
 # [1] Core Utilities & Logging
 log_info() { printf '\033[1;34m[INFO]\033[0m %s\n' "$*" >&2; }
 log_ok()   { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*" >&2; }
 log_warn() { printf '\033[1;33m[WARN]\033[0m %s\n' "$*" >&2; }
 log_err()  { printf '\033[1;31m[ERR ]\033[0m %s\n' "$*" >&2; }
-log_dbg()  { [ "$CFG_DEBUG" = "1" ] && printf '\033[0;36m[DBG ]\033[0m %s\n' "$*" >&2 || true; }
+log_dbg()  { if [ "$CFG_DEBUG" = "1" ]; then printf '\033[0;36m[DBG ]\033[0m %s\n' "$*" >&2; fi; }
 
 die() {
     log_err "$*"
@@ -173,7 +189,7 @@ trap on_exit_cleanup EXIT INT TERM
 
 try_cmd() {
     log_dbg "exec: $*"
-    "$@" && return 0 || return $?
+    if "$@"; then return 0; else return $?; fi
 }
 
 is_uint() {
@@ -190,7 +206,7 @@ sleep_brief() {
 sanitize_id() {
     _raw="$1"
     _clean="$(printf '%s' "$_raw" | tr -c 'A-Za-z0-9_-' '_' | sed 's/^_*//; s/_*$//')"
-    [ -n "$_clean" ] && printf '%s' "$_clean" || printf 'rig1'
+    if [ -n "$_clean" ]; then printf '%s' "$_clean"; else printf 'rig1'; fi
 }
 
 fmt_kb() {
@@ -258,7 +274,7 @@ Default wallet:
 
 Lifecycle:
   (default)                Sensor -> validasi -> pasang/unduh -> probe GPU -> run -> selftest -> watchdog
-  --plan, --dry-run        Tampilkan spesifikasi lengkap & rencana tanpa mengubah sistem/mengunduh
+  --plan, --dry-run        Tampilkan spesifikasi lengkap & klasifikasi GPU tanpa mengubah sistem/mengunduh
   --check-only             Cek kelayakan mesin; exit 0 jika kompatibel, exit 2 jika tidak
   --status                 Cek instance miner & watchdog yang dikelola script ini
   --stop [--all]           Hentikan watchdog & miner
@@ -283,7 +299,7 @@ Options (juga bisa lewat ENV):
       --no-watchdog        Nonaktifkan watchdog supervisor
       --foreground         Jalankan di foreground (mematikan watchdog)
       --skip-selftest      Lewati cek log awal setelah launch
-      --allow-igpu         Izinkan percobaan di Intel iGPU saja
+      --allow-igpu         Izinkan percobaan pada iGPU AMD/Intel atau GPU Intel Arc [alias: --allow-intel]
       --log-file PATH      Path file log miner [ENV: LOG_FILE]
       --err-log PATH       Path file log watchdog/error [ENV: ERR_LOG]
       --debug              Aktifkan trace debug (set -x) [ENV: DEBUG=1]
@@ -347,7 +363,7 @@ parse_args() {
             --no-watchdog)    CFG_WATCHDOG="0"; shift ;;
             --foreground)     CFG_FOREGROUND="1"; shift ;;
             --skip-selftest)  CFG_SKIP_SELFTEST="1"; shift ;;
-            --allow-igpu)     CFG_ALLOW_IGPU="1"; shift ;;
+            --allow-igpu|--allow-intel) CFG_ALLOW_IGPU="1"; shift ;;
             --log-file)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan PATH."
                 CFG_LOG_FILE="$2"; STATE_CUSTOM_LOG="1"; shift 2 ;;
@@ -367,6 +383,7 @@ parse_args() {
 sys_init_runtime_paths() {
     STATE_UID="$(id -u 2>/dev/null || printf '0')"
     STATE_USER="$(id -un 2>/dev/null || printf 'unknown')"
+    STATE_USER_GROUPS="$(id -Gn 2>/dev/null || printf '-')"
     if [ "$STATE_UID" -eq 0 ]; then
         STATE_UNPRIVILEGED="0"
         STATE_SUDO_INFO="root (penuh)"
@@ -388,8 +405,8 @@ sys_init_runtime_paths() {
     STATE_WORKER_SAFE="$(sanitize_id "$CFG_WORKER")"
     CFG_WORKER="$STATE_WORKER_SAFE"
 
-    [ "$STATE_CUSTOM_LOG" = "1" ] || CFG_LOG_FILE="${STATE_RUNTIME_DIR}/srbminer_${STATE_WORKER_SAFE}.log"
-    [ "$STATE_CUSTOM_ERR" = "1" ] || CFG_ERR_LOG="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.log"
+    if [ "$STATE_CUSTOM_LOG" != "1" ]; then CFG_LOG_FILE="${STATE_RUNTIME_DIR}/srbminer_${STATE_WORKER_SAFE}.log"; fi
+    if [ "$STATE_CUSTOM_ERR" != "1" ]; then CFG_ERR_LOG="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.log"; fi
     CFG_PID_FILE="${STATE_RUNTIME_DIR}/srbminer_${STATE_WORKER_SAFE}.pid"
     STATE_WATCHDOG_PID_FILE="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.pid"
     STATE_WATCHDOG_SCRIPT="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.sh"
@@ -409,7 +426,7 @@ sys_refresh_install_paths() {
     STATE_RUNNER_SCRIPT="${STATE_INSTALL_DIR%/}/run_${STATE_WORKER_SAFE}.sh"
 }
 
-# [3] Autonomous Telemetry Sensor & Decision Engine
+# [3] Autonomous Telemetry Sensor & GPU Classifier
 vendor_name() {
     case "$1" in
         0x10de|0x10DE) printf 'NVIDIA' ;;
@@ -423,17 +440,87 @@ vendor_name() {
         0x80ee)        printf 'VirtualBox (Virtual)' ;;
         0x1414)        printf 'Hyper-V (Virtual)' ;;
         0x1a03)        printf 'ASPEED BMC' ;;
-        0x102b)        printf 'Matrox' ;;
+        0x102b)        printf 'Matrox BMC' ;;
         *)             printf 'Unknown(%s)' "$1" ;;
     esac
 }
 
-mark_vendor() {
+pci_class_label() {
+    case "$1" in
+        0x0300*) printf 'VGA' ;;
+        0x0301*) printf 'XGA' ;;
+        0x0302*) printf '3D-Controller' ;;
+        0x0380*) printf 'Display' ;;
+        *)       printf 'Class(%s)' "$1" ;;
+    esac
+}
+
+gpu_line_label() {
+    _gn="$1"
+    [ -n "$_gn" ] || { printf '-'; return 0; }
+    if printf '%s' "$_gn" | grep -qiE 'Tesla|A100|A800|A40|A30|A16|A10\b|H100|H200|H800|B100|B200|GB200|L40S?|L4\b|L2\b|T4\b|P100|P40|P4\b|V100|M60|M40|K80|Instinct|MI[0-9]{2,3}|Data Center GPU|Gaudi|Flex [0-9]'; then
+        printf 'DataCenter/AI'
+    elif printf '%s' "$_gn" | grep -qiE 'Quadro|RTX PRO|RTX A[0-9]{4}|RTX [2-6]000 Ada|Radeon PRO|FirePro|Arc Pro'; then
+        printf 'Workstation'
+    elif printf '%s' "$_gn" | grep -qiE 'Laptop GPU|Max-Q|Mobile|MX[0-9]{3}|(GeForce|RTX|GTX) [0-9]{3,4}M\b|RX [0-9]{3,4}[MS]\b|Radeon [0-9]{3}M\b'; then
+        printf 'Mobile/Laptop'
+    elif printf '%s' "$_gn" | grep -qiE 'GeForce|RTX|GTX|Radeon RX|Radeon VII|Intel Arc|Arc [AB][0-9]{3}'; then
+        printf 'Gaming/Consumer'
+    else
+        printf '-'
+    fi
+}
+
+pci_is_egpu() {
+    _pdir="$1"
+    _real="$(readlink -f "$_pdir" 2>/dev/null || printf '%s' "$_pdir")"
+    _cur="$_real"
+    _lvl=0
+    while [ "$_lvl" -lt 6 ] && [ -n "$_cur" ] && [ "$_cur" != "/" ]; do
+        case "$_cur" in */pci*) ;; *) break ;; esac
+        if [ -r "${_cur}/removable" ]; then
+            _rv="$(cat "${_cur}/removable" 2>/dev/null || true)"
+            if [ "$_rv" = "removable" ]; then return 0; fi
+        fi
+        if [ -r "${_cur}/untrusted" ]; then
+            _uv="$(cat "${_cur}/untrusted" 2>/dev/null || true)"
+            if [ "$_uv" = "1" ]; then return 0; fi
+        fi
+        _cur="$(dirname "$_cur")"
+        _lvl=$((_lvl + 1))
+    done
+    return 1
+}
+
+pci_drm_mem_mb() {
+    _pdir="$1"
+    _mfile="$2"
+    if [ -r "${_pdir}/${_mfile}" ]; then
+        _vb="$(cat "${_pdir}/${_mfile}" 2>/dev/null || true)"
+        if is_uint "${_vb:-}"; then
+            awk -v b="$_vb" 'BEGIN { printf "%d", b/1048576 }'
+            return 0
+        fi
+    fi
+    for _cd in "${_pdir}"/drm/card*; do
+        if [ -r "${_cd}/${_mfile}" ]; then
+            _vb="$(cat "${_cd}/${_mfile}" 2>/dev/null || true)"
+            if is_uint "${_vb:-}"; then
+                awk -v b="$_vb" 'BEGIN { printf "%d", b/1048576 }'
+                return 0
+            fi
+        fi
+    done
+    printf ''
+}
+
+mark_vendor_basic() {
     case "$1" in
         0x10de|0x10DE) STATE_HAS_NVIDIA_PCI="1" ;;
         0x1002)        STATE_HAS_AMD_PCI="1" ;;
         0x8086)        STATE_HAS_INTEL_PCI="1" ;;
         0x1af4|0x1234|0x1b36|0x15ad|0x1013|0x80ee|0x1414) STATE_HAS_VIRTUAL_GPU="1" ;;
+        0x1a03|0x102b) STATE_HAS_BMC_DISPLAY="1" ;;
     esac
 }
 
@@ -441,27 +528,56 @@ auto_sense_system() {
     STATE_ARCH="$(uname -m 2>/dev/null || printf 'unknown')"
     case "$STATE_ARCH" in amd64) STATE_ARCH="x86_64" ;; esac
     STATE_KERNEL="$(uname -r 2>/dev/null || printf 'unknown')"
-    [ -r /proc/1/comm ] && STATE_INIT_SYS="$(cat /proc/1/comm 2>/dev/null || printf 'unknown')"
+    if [ -r /proc/1/comm ]; then
+        STATE_INIT_SYS="$(cat /proc/1/comm 2>/dev/null || printf 'unknown')"
+    fi
 
     if [ -r /etc/os-release ]; then
         STATE_OS_NAME="$(grep -m1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)"
-        [ -z "$STATE_OS_NAME" ] && STATE_OS_NAME="$(grep -m1 '^NAME=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)"
+        if [ -z "$STATE_OS_NAME" ]; then
+            STATE_OS_NAME="$(grep -m1 '^NAME=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)"
+        fi
         STATE_OS_ID="$(grep -m1 '^ID=' /etc/os-release | cut -d= -f2- | tr -d '"' || true)"
     fi
 
-    STATE_ENV_TYPE="Bare-metal / VM"
+    STATE_ENV_TYPE="Bare-metal"
+    STATE_ENV_IS_VIRT="0"
     if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
         STATE_ENV_TYPE="Container"
+        STATE_ENV_IS_VIRT="1"
     elif [ -r /proc/1/cgroup ] && grep -qiE 'docker|containerd|kubepods|lxc|podman' /proc/1/cgroup 2>/dev/null; then
         STATE_ENV_TYPE="Container"
+        STATE_ENV_IS_VIRT="1"
+    fi
+    if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
+        STATE_ENV_TYPE="WSL/Hyper-V"
+        STATE_ENV_IS_VIRT="1"
     fi
     if command -v systemd-detect-virt >/dev/null 2>&1; then
         _v="$(systemd-detect-virt 2>/dev/null || true)"
-        [ -n "$_v" ] && STATE_ENV_TYPE="${STATE_ENV_TYPE} (virt=${_v})"
+        if [ -n "$_v" ] && [ "$_v" != "none" ]; then
+            STATE_ENV_IS_VIRT="1"
+            if [ "$STATE_ENV_TYPE" = "Container" ] || [ "$STATE_ENV_TYPE" = "WSL/Hyper-V" ]; then
+                STATE_ENV_TYPE="${STATE_ENV_TYPE} (virt=${_v})"
+            else
+                STATE_ENV_TYPE="VM (virt=${_v})"
+            fi
+        fi
+    fi
+    if [ "$STATE_ENV_TYPE" = "Bare-metal" ] && [ -r /sys/class/dmi/id/product_name ]; then
+        _dp="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+        case "$_dp" in
+            *Virtual*|*QEMU*|*KVM*|*VMware*|*Bochs*|*HVM*|*Standard*PC*)
+                STATE_ENV_TYPE="VM"
+                STATE_ENV_IS_VIRT="1"
+                ;;
+        esac
     fi
     if [ -r /sys/class/dmi/id/product_name ]; then
         _prod="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
-        [ -n "$_prod" ] && STATE_ENV_TYPE="${STATE_ENV_TYPE} [${_prod}]"
+        if [ -n "$_prod" ]; then
+            STATE_ENV_TYPE="${STATE_ENV_TYPE} [${_prod}]"
+        fi
     fi
 
     if [ -r /proc/uptime ]; then
@@ -493,14 +609,16 @@ auto_sense_system() {
     fi
 
     STATE_CPU_MODEL="$(grep -m1 -E '^(model name|Hardware|Processor)' /proc/cpuinfo 2>/dev/null | cut -d: -f2- | sed 's/^[[:space:]]*//' || true)"
-    [ -n "$STATE_CPU_MODEL" ] || STATE_CPU_MODEL="unknown"
+    if [ -z "$STATE_CPU_MODEL" ]; then STATE_CPU_MODEL="unknown"; fi
     STATE_CPU_CORES="$(command -v nproc >/dev/null 2>&1 && nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
-    is_uint "$STATE_CPU_CORES" || STATE_CPU_CORES="1"
+    if ! is_uint "$STATE_CPU_CORES"; then STATE_CPU_CORES="1"; fi
 
     _flags="$(grep -m1 '^flags' /proc/cpuinfo 2>/dev/null || true)"
     _fl_out=""
     for _fl in aes avx avx2 avx512f sha_ni; do
-        printf '%s' " $_flags " | grep -q " $_fl " && _fl_out="${_fl_out}${_fl_out:+ }$_fl" || true
+        if printf '%s' " $_flags " | grep -q " $_fl "; then
+            _fl_out="${_fl_out}${_fl_out:+ }$_fl"
+        fi
     done
     STATE_CPU_FLAGS="${_fl_out:-none}"
 
@@ -547,7 +665,7 @@ auto_sense_system() {
         ''|max|*[!0-9]*) ;;
         *)
             _cg_mb="$(awk -v b="$_cg" 'BEGIN { if (b < 1000000000000000) printf "%d", b/1048576 }')"
-            [ -n "$_cg_mb" ] && STATE_CGROUP_LIMIT_MB="$_cg_mb"
+            if [ -n "$_cg_mb" ]; then STATE_CGROUP_LIMIT_MB="$_cg_mb"; fi
             ;;
     esac
 }
@@ -573,7 +691,10 @@ auto_sense_libc() {
             STATE_LIBC="glibc"
         else
             for _m in /lib/ld-musl-*.so*; do
-                [ -e "$_m" ] && STATE_LIBC="musl" && break
+                if [ -e "$_m" ]; then
+                    STATE_LIBC="musl"
+                    break
+                fi
             done
         fi
     fi
@@ -594,9 +715,12 @@ auto_sense_libc() {
         _pat="${_pair#*:}"
         _hit=""
         for _dir in /lib /lib64 /usr/lib /usr/lib64 /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64 /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu; do
-            [ -d "$_dir" ] || continue
+            if [ ! -d "$_dir" ]; then continue; fi
             for _f in "$_dir"/$_pat; do
-                [ -e "$_f" ] && _hit="$_f" && break 2
+                if [ -e "$_f" ]; then
+                    _hit="$_f"
+                    break 2
+                fi
             done
         done
         if [ -n "$_hit" ]; then
@@ -614,7 +738,7 @@ dir_mount_info() {
         _cp="$(dirname "$_cp")"
     done
     _mp="$(df -Pk "$_cp" 2>/dev/null | awk 'NR>=2 && $(NF-1) ~ /%$/ {print $NF; exit}' || true)"
-    [ -n "$_mp" ] || _mp="/"
+    if [ -z "$_mp" ]; then _mp="/"; fi
     _mmeta="$(awk -v mp="$_mp" '$2 == mp {fst=$3; opt=$4} END {if (fst) print fst "|" opt}' /proc/mounts 2>/dev/null || true)"
     printf '%s|%s' "$_mp" "${_mmeta:-unknown|}"
 }
@@ -678,8 +802,10 @@ auto_sense_disk() {
         _seen="$_seen $_p"
 
         _df="$(df -Pk "$_check" 2>/dev/null | awk 'NR>=2 && $(NF-1) ~ /%$/ {printf "%s|%s|%s|%s|%s", $(NF-4), $(NF-3), $(NF-2), $(NF-1), $NF; exit}' || true)"
-        [ -n "$_df" ] || _df="$(df -k "$_check" 2>/dev/null | awk 'NR>=2 && $(NF-1) ~ /%$/ {printf "%s|%s|%s|%s|%s", $(NF-4), $(NF-3), $(NF-2), $(NF-1), $NF; exit}' || true)"
-        [ -n "$_df" ] || continue
+        if [ -z "$_df" ]; then
+            _df="$(df -k "$_check" 2>/dev/null | awk 'NR>=2 && $(NF-1) ~ /%$/ {printf "%s|%s|%s|%s|%s", $(NF-4), $(NF-3), $(NF-2), $(NF-1), $NF; exit}' || true)"
+        fi
+        if [ -z "$_df" ]; then continue; fi
 
         _tot="$(printf '%s' "$_df" | cut -d'|' -f1)"
         _usd="$(printf '%s' "$_df" | cut -d'|' -f2)"
@@ -690,14 +816,14 @@ auto_sense_disk() {
         _mmeta="$(awk -v mp="$_mp" '$2 == mp {fst=$3; opt=$4} END {if (fst) print fst "|" opt}' /proc/mounts 2>/dev/null || true)"
         _fst="${_mmeta%%|*}"
         _opt="${_mmeta#*|}"
-        [ -n "$_fst" ] || _fst="?"
+        if [ -z "$_fst" ]; then _fst="?"; fi
 
         _rw="rw"
         case ",${_opt}," in *,ro,*) _rw="ro" ;; esac
         _ex="exec"
         case ",${_opt}," in *,noexec,*) _ex="noexec" ;; esac
 
-        _row="$(printf '%-10s %8s tot | %8s used | %8s free (%4s) | %-7s %s,%s [mp=%s]' \
+        _row="$(printf '%-12s %8s tot | %8s used | %8s free (%4s) | %-7s %s,%s [mp=%s]' \
             "$_p" "$(fmt_kb "$_tot")" "$(fmt_kb "$_usd")" "$(fmt_kb "$_avl")" "$_pct" "$_fst" "$_rw" "$_ex" "$_mp")"
         if [ -z "$STATE_DISK_REPORT" ]; then
             STATE_DISK_REPORT="$_row"
@@ -711,29 +837,52 @@ $_row"
 auto_sense_gpu() {
     STATE_HAS_NVIDIA_PCI="0"
     STATE_HAS_AMD_PCI="0"
+    STATE_HAS_AMD_DGPU="0"
+    STATE_HAS_AMD_IGPU="0"
     STATE_HAS_INTEL_PCI="0"
+    STATE_HAS_INTEL_DGPU="0"
+    STATE_HAS_INTEL_IGPU="0"
     STATE_HAS_VIRTUAL_GPU="0"
+    STATE_HAS_BMC_DISPLAY="0"
+    STATE_HAS_EGPU="0"
+    STATE_HAS_TB_DEVICE="0"
+    STATE_HAS_VGPU_NVIDIA="0"
     STATE_PCI_GPU_COUNT="0"
     STATE_PCI_GPU_LINES=""
     STATE_LSPCI_LINES=""
     STATE_DEV_NVIDIA_COUNT="0"
+    STATE_NVIDIA_RW_COUNT="0"
     STATE_DEV_DRI_RENDER_COUNT="0"
+    STATE_RENDER_RW_COUNT="0"
     STATE_DEV_KFD="0"
+    STATE_KFD_RW="0"
+    STATE_DEV_DXG="0"
     STATE_NVIDIA_SMI_GPUS="0"
     STATE_NVIDIA_DETAIL=""
+    STATE_NVIDIA_VIRT_MODE=""
+    STATE_NVIDIA_MIG_INFO=""
     STATE_ROCM_DETAIL=""
     STATE_OPENCL_DETAIL=""
     _summary=""
+
+    for _tb in /sys/bus/thunderbolt/devices/[0-9]*-[0-9]*; do
+        if [ -e "$_tb" ]; then
+            STATE_HAS_TB_DEVICE="1"
+            break
+        fi
+    done
 
     if command -v lspci >/dev/null 2>&1; then
         STATE_LSPCI_LINES="$(lspci 2>/dev/null | grep -iE 'vga|3d|display' || true)"
     fi
 
     for _dev in /sys/bus/pci/devices/*; do
-        [ -r "${_dev}/class" ] || continue
+        if [ ! -r "${_dev}/class" ]; then continue; fi
         _cls="$(cat "${_dev}/class" 2>/dev/null || true)"
         case "$_cls" in 0x03*) ;; *) continue ;; esac
+
         STATE_PCI_GPU_COUNT=$((STATE_PCI_GPU_COUNT + 1))
+        _bdf="${_dev##*/}"
         _vnd="$(cat "${_dev}/vendor" 2>/dev/null || printf '?')"
         _did="$(cat "${_dev}/device" 2>/dev/null || printf '?')"
         _drv="-"
@@ -741,10 +890,89 @@ auto_sense_gpu() {
             _drv="$(readlink "${_dev}/driver" 2>/dev/null || printf '-')"
             _drv="${_drv##*/}"
         fi
-        mark_vendor "$_vnd"
+
+        _clbl="$(pci_class_label "$_cls")"
         _vn="$(vendor_name "$_vnd")"
-        _summary="${_summary}${_summary:+, }PCI:${_vn}(${_vnd}:${_did})"
-        _pline="${_dev##*/} | ${_vn} (${_vnd}:${_did}) | drv=${_drv}"
+        mark_vendor_basic "$_vnd"
+
+        _pname=""
+        if command -v lspci >/dev/null 2>&1; then
+            _pname="$(lspci -s "$_bdf" 2>/dev/null | cut -d: -f3- | sed 's/^ //' || true)"
+            if [ -z "$_pname" ]; then
+                _pname="$(lspci -s "${_bdf#0000:}" 2>/dev/null | cut -d: -f3- | sed 's/^ //' || true)"
+            fi
+        fi
+
+        _vram_mb="$(pci_drm_mem_mb "$_dev" "mem_info_vram_total")"
+        _gtt_mb="$(pci_drm_mem_mb "$_dev" "mem_info_gtt_total")"
+        _line="$(gpu_line_label "$_pname")"
+        _type="Unknown"
+
+        if pci_is_egpu "$_dev"; then
+            STATE_HAS_EGPU="1"
+            _egpu_tag="/eGPU"
+        else
+            _egpu_tag=""
+        fi
+
+        case "$_vnd" in
+            0x10de|0x10DE)
+                if [ "$STATE_ENV_IS_VIRT" = "1" ]; then
+                    _type="dGPU/Cloud-Passthrough${_egpu_tag}"
+                else
+                    _type="dGPU${_egpu_tag}"
+                fi
+                ;;
+            0x1002)
+                if printf '%s' "$_pname" | grep -qiE 'Instinct|MI[0-9]{2,3}|Radeon PRO|FirePro'; then
+                    _type="dGPU${_egpu_tag}"
+                    STATE_HAS_AMD_DGPU="1"
+                elif printf '%s' "$_pname" | grep -qiE 'Radeon RX|Radeon VII|Vega (56|64)|R9 |R7 |RX [0-9]{3,4}'; then
+                    _type="dGPU${_egpu_tag}"
+                    STATE_HAS_AMD_DGPU="1"
+                elif printf '%s' "$_pname" | grep -qiE 'Renoir|Cezanne|Barcelo|Rembrandt|Phoenix|Hawk Point|Strix|Raphael|Granite Ridge|Picasso|Raven|Lucienne|Mendocino|Kaveri|Carrizo|Stoney|Vega [0-9]{1,2}\b'; then
+                    _type="iGPU/APU"
+                    STATE_HAS_AMD_IGPU="1"
+                elif [ -n "$_vram_mb" ] && is_uint "$_vram_mb" && [ "$_vram_mb" -ge 2048 ]; then
+                    _type="dGPU${_egpu_tag}"
+                    STATE_HAS_AMD_DGPU="1"
+                elif [ -n "$_vram_mb" ] && is_uint "$_vram_mb" && [ "$_vram_mb" -le 512 ] && [ -n "$_gtt_mb" ] && is_uint "$_gtt_mb" && [ "$_gtt_mb" -gt "$_vram_mb" ]; then
+                    _type="iGPU/APU"
+                    STATE_HAS_AMD_IGPU="1"
+                else
+                    _type="AMD-GPU(belum pasti)${_egpu_tag}"
+                    STATE_HAS_AMD_DGPU="1"
+                fi
+                if [ "$STATE_ENV_IS_VIRT" = "1" ] && [ "$_type" = "dGPU" ]; then
+                    _type="dGPU/Cloud-Passthrough"
+                fi
+                ;;
+            0x8086)
+                if printf '%s' "$_pname" | grep -qiE '\bArc\b|\bDG[12]\b|Data Center GPU|Flex [0-9]'; then
+                    _type="dGPU(Intel Arc)${_egpu_tag}"
+                    STATE_HAS_INTEL_DGPU="1"
+                elif printf '%s' "$_did" | grep -qiE '^0x(569|56a|56b|56c|e20|e21)'; then
+                    _type="dGPU(Intel Arc)${_egpu_tag}"
+                    STATE_HAS_INTEL_DGPU="1"
+                else
+                    _type="iGPU"
+                    STATE_HAS_INTEL_IGPU="1"
+                fi
+                ;;
+            0x1af4|0x1234|0x1b36|0x15ad|0x1013|0x80ee|0x1414)
+                _type="Virtual Display"
+                ;;
+            0x1a03|0x102b)
+                _type="BMC Display"
+                ;;
+        esac
+
+        _extra=""
+        if [ -n "$_vram_mb" ] && is_uint "$_vram_mb" && [ "$_vram_mb" -gt 0 ]; then
+            _extra=" | vram=${_vram_mb} MiB"
+        fi
+        _summary="${_summary}${_summary:+, }PCI:${_vn}[${_type}](${_vnd}:${_did})"
+        _pline="${_bdf} | ${_clbl} | ${_vn} (${_vnd}:${_did}) | drv=${_drv} | tipe=${_type} | lini=${_line}${_extra}"
         if [ -z "$STATE_PCI_GPU_LINES" ]; then
             STATE_PCI_GPU_LINES="$_pline"
         else
@@ -754,7 +982,7 @@ $_pline"
     done
 
     for _d in /sys/class/drm/card* /sys/class/drm/renderD*; do
-        [ -e "$_d" ] || continue
+        if [ ! -e "$_d" ]; then continue; fi
         _nm="${_d##*/}"
         case "$_nm" in
             *-Virtual-*)
@@ -765,25 +993,76 @@ $_pline"
                 case "$_nm" in *-[A-Za-z]*) continue ;; esac
                 if [ -r "${_d}/device/vendor" ]; then
                     _vnd="$(cat "${_d}/device/vendor" 2>/dev/null || printf '?')"
-                    mark_vendor "$_vnd"
+                    mark_vendor_basic "$_vnd"
+                    if [ "$_vnd" = "0x1002" ] && [ "$STATE_HAS_AMD_DGPU" = "0" ] && [ "$STATE_HAS_AMD_IGPU" = "0" ]; then
+                        STATE_HAS_AMD_DGPU="1"
+                    fi
                 fi
                 ;;
         esac
     done
 
-    for _n in /dev/nvidia[0-9]*; do [ -c "$_n" ] && STATE_DEV_NVIDIA_COUNT=$((STATE_DEV_NVIDIA_COUNT + 1)); done
-    for _r in /dev/dri/renderD*; do [ -c "$_r" ] && STATE_DEV_DRI_RENDER_COUNT=$((STATE_DEV_DRI_RENDER_COUNT + 1)); done
-    [ -c /dev/kfd ] && STATE_DEV_KFD="1"
+    for _n in /dev/nvidia[0-9]*; do
+        if [ -c "$_n" ]; then
+            STATE_DEV_NVIDIA_COUNT=$((STATE_DEV_NVIDIA_COUNT + 1))
+            if [ -r "$_n" ] && [ -w "$_n" ]; then
+                STATE_NVIDIA_RW_COUNT=$((STATE_NVIDIA_RW_COUNT + 1))
+            fi
+        fi
+    done
+    for _r in /dev/dri/renderD*; do
+        if [ -c "$_r" ]; then
+            STATE_DEV_DRI_RENDER_COUNT=$((STATE_DEV_DRI_RENDER_COUNT + 1))
+            if [ -r "$_r" ] && [ -w "$_r" ]; then
+                STATE_RENDER_RW_COUNT=$((STATE_RENDER_RW_COUNT + 1))
+            fi
+        fi
+    done
+    if [ -c /dev/kfd ]; then
+        STATE_DEV_KFD="1"
+        if [ -r /dev/kfd ] && [ -w /dev/kfd ]; then
+            STATE_KFD_RW="1"
+        fi
+    fi
+    if [ -c /dev/dxg ]; then
+        STATE_DEV_DXG="1"
+    fi
 
     if command -v nvidia-smi >/dev/null 2>&1; then
         _nout="$(nvidia-smi -L 2>/dev/null || true)"
         if [ -n "$_nout" ]; then
             STATE_NVIDIA_SMI_GPUS="$(printf '%s\n' "$_nout" | grep -c '^GPU ' || true)"
-            is_uint "$STATE_NVIDIA_SMI_GPUS" || STATE_NVIDIA_SMI_GPUS="0"
+            if ! is_uint "$STATE_NVIDIA_SMI_GPUS"; then STATE_NVIDIA_SMI_GPUS="0"; fi
             if [ "$STATE_NVIDIA_SMI_GPUS" -gt 0 ]; then
-                STATE_NVIDIA_DETAIL="$(nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader 2>/dev/null | head -n 8 || true)"
+                STATE_NVIDIA_DETAIL="$(nvidia-smi --query-gpu=index,name,memory.total,driver_version,pci.bus_id --format=csv,noheader 2>/dev/null | head -n 8 || true)"
+                STATE_NVIDIA_MIG_INFO="$(nvidia-smi --query-gpu=mig.mode.current --format=csv,noheader 2>/dev/null | tr '\n' ',' | sed 's/,$//' || true)"
+                _nq="$(nvidia-smi -q 2>/dev/null || true)"
+                if [ -n "$_nq" ]; then
+                    _vmodes="$(printf '%s\n' "$_nq" | awk -F: '
+                        /^[[:space:]]*(Virtualization Mode|vGPU Software Licensed Product|Host VGPU Mode)[[:space:]]*:/ {
+                            k=$1; v=$2
+                            gsub(/^[ \t]+|[ \t]+$/, "", k)
+                            gsub(/^[ \t]+|[ \t]+$/, "", v)
+                            if (v != "" && v != "N/A" && v != "None" && v != "[N/A]") print k "=" v
+                        }' | head -n 4 | tr '\n' ';' | sed 's/;$//' || true)"
+                    if [ -n "$_vmodes" ]; then
+                        STATE_NVIDIA_VIRT_MODE="$_vmodes"
+                        if printf '%s' "$_vmodes" | grep -qi 'vgpu'; then
+                            STATE_HAS_VGPU_NVIDIA="1"
+                        fi
+                    fi
+                fi
                 _nnames="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 2 | tr '\n' ',' | sed 's/,$//' || true)"
-                _summary="NVIDIA x${STATE_NVIDIA_SMI_GPUS}${_nnames:+ (${_nnames})}"
+                _ntag=""
+                if [ "$STATE_HAS_VGPU_NVIDIA" = "1" ]; then
+                    _ntag=" [vGPU]"
+                elif [ "$STATE_ENV_IS_VIRT" = "1" ]; then
+                    _ntag=" [Cloud/Passthrough]"
+                elif [ "$STATE_HAS_EGPU" = "1" ]; then
+                    _ntag=" [eGPU]"
+                fi
+                _nline="$(gpu_line_label "${_nnames:-}")"
+                _summary="NVIDIA x${STATE_NVIDIA_SMI_GPUS}${_ntag}${_nnames:+ (${_nnames})}${_nline:+ [${_nline}]}"
             fi
         fi
     fi
@@ -795,21 +1074,34 @@ $_pline"
         STATE_OPENCL_DETAIL="$(clinfo -l 2>/dev/null | head -n 6 || true)"
     fi
 
-    [ -n "$_summary" ] && STATE_GPU_SUMMARY="$_summary" || STATE_GPU_SUMMARY="tidak terdeteksi (CPU-only)"
+    if [ -n "$_summary" ]; then
+        STATE_GPU_SUMMARY="$_summary"
+    else
+        STATE_GPU_SUMMARY="tidak terdeteksi (CPU-only)"
+    fi
 }
 
 auto_sense_net_and_tools() {
-    if command -v hostname >/dev/null 2>&1; then
-        _ips="$(hostname -i 2>/dev/null || true)"
-        [ -n "$_ips" ] && STATE_LOCAL_IP="$_ips"
-    fi
-    if [ "$STATE_LOCAL_IP" = "-" ] && command -v ip >/dev/null 2>&1; then
+    _ips=""
+    if command -v ip >/dev/null 2>&1; then
         _ips="$(ip -4 addr show scope global 2>/dev/null | awk '/inet /{print $2}' | cut -d/ -f1 | tr '\n' ' ' | sed 's/ $//' || true)"
-        [ -n "$_ips" ] && STATE_LOCAL_IP="$_ips"
     fi
+    if [ -z "$_ips" ] && command -v hostname >/dev/null 2>&1; then
+        _hips="$(hostname -I 2>/dev/null || hostname -i 2>/dev/null || true)"
+        _filt=""
+        for _h in $_hips; do
+            case "$_h" in 127.*|::1) ;; *) _filt="${_filt}${_filt:+ }$_h" ;; esac
+        done
+        _ips="$_filt"
+    fi
+    if [ -z "$_ips" ] && command -v ifconfig >/dev/null 2>&1; then
+        _ips="$(ifconfig 2>/dev/null | awk '/inet /{print $2}' | sed 's/^addr://' | grep -v '^127\.' | tr '\n' ' ' | sed 's/ $//' || true)"
+    fi
+    STATE_LOCAL_IP="${_ips:--}"
+
     if [ -r /etc/resolv.conf ]; then
         _ns="$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null | head -n 3 | tr '\n' ' ' | sed 's/ $//' || true)"
-        [ -n "$_ns" ] && STATE_DNS_SERVERS="$_ns"
+        if [ -n "$_ns" ]; then STATE_DNS_SERVERS="$_ns"; fi
     fi
 
     if command -v python3 >/dev/null 2>&1; then
@@ -849,20 +1141,20 @@ auto_choose_install_dir() {
     if [ "$STATE_UNPRIVILEGED" = "0" ]; then
         _cands="/var/tmp/srbminer /opt/srbminer /tmp/srbminer"
     else
-        [ -n "${HOME:-}" ] && _cands="${HOME}/.local/share/srbminer"
+        if [ -n "${HOME:-}" ]; then _cands="${HOME}/.local/share/srbminer"; fi
         _cands="$_cands /var/tmp/srbminer_u${STATE_UID} /tmp/srbminer_u${STATE_UID}"
     fi
 
     for _cand in $_cands; do
         _mb="$(dir_avail_mb "$_cand")"
-        [ "$_mb" -ge 250 ] || continue
-        dir_mount_is_noexec "$_cand" && continue
+        if [ "$_mb" -lt 250 ]; then continue; fi
+        if dir_mount_is_noexec "$_cand"; then continue; fi
         if [ "$CFG_ACTION" = "run" ]; then
             dir_probe_exec_write "$_cand" || continue
         else
             _anc="$_cand"
             while [ ! -e "$_anc" ] && [ "$_anc" != "/" ]; do _anc="$(dirname "$_anc")"; done
-            [ -w "$_anc" ] || continue
+            if [ ! -w "$_anc" ]; then continue; fi
         fi
         STATE_INSTALL_DIR="$_cand"
         STATE_INSTALL_SOURCE="auto (exec OK, ${_mb} MiB bebas)"
@@ -924,10 +1216,10 @@ auto_decide_pool() {
     esac
 
     STATE_POOL_STATUS="UNREACHABLE via ${STATE_TCP_PROBE_TOOL}"
-    [ "$CFG_AUTO_ROUTE" = "1" ] || return 0
+    if [ "$CFG_AUTO_ROUTE" != "1" ]; then return 0; fi
 
     _fb_list=""
-    [ -n "$CFG_BACKUP_POOL" ] && _fb_list="$CFG_BACKUP_POOL"
+    if [ -n "$CFG_BACKUP_POOL" ]; then _fb_list="$CFG_BACKUP_POOL"; fi
     case "$CFG_POOL" in
         *luckypool.io:*)
             _lp_route="$(printf '%s' "$CFG_POOL" | sed 's/luckypool\.io/lproute.com/')"
@@ -968,47 +1260,121 @@ auto_decide_execution_plan() {
         add_warn_note "C library tidak teridentifikasi; pastikan GNU glibc tersedia."
     fi
 
+    # Urutan evaluasi: NVIDIA siap -> AMD dGPU siap -> NVIDIA belum berdriver -> AMD dGPU belum siap
+    # -> AMD iGPU/APU -> Intel Arc/iGPU -> WSL2 /dev/dxg -> fallback renderD* non-virtual/non-BMC -> CPU-only/Virtual
     if [ "$STATE_NVIDIA_SMI_GPUS" -gt 1 ]; then
         STATE_TOPOLOGY_ID="T1"
         STATE_TOPOLOGY_DESC="Multi-GPU NVIDIA (${STATE_NVIDIA_SMI_GPUS} unit siap)"
+        if [ "$STATE_HAS_VGPU_NVIDIA" = "1" ]; then
+            add_warn_note "Mode NVIDIA vGPU terdeteksi; pastikan profil lisensi/komputasi CUDA diizinkan oleh hypervisor."
+        fi
+        if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_DEV_NVIDIA_COUNT" -gt 0 ] && [ "$STATE_NVIDIA_RW_COUNT" -eq 0 ]; then
+            STATE_COMPATIBLE="0"
+            add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/nvidia* (cek grup video/render atau jalankan sebagai root)."
+        fi
     elif [ "$STATE_NVIDIA_SMI_GPUS" -eq 1 ]; then
         STATE_TOPOLOGY_ID="T2"
         STATE_TOPOLOGY_DESC="Single-GPU NVIDIA (1 unit siap)"
-    elif [ "$STATE_HAS_AMD_PCI" = "1" ] && { [ "$STATE_DEV_KFD" = "1" ] || [ "$STATE_DEV_DRI_RENDER_COUNT" -gt 0 ]; }; then
+        if [ "$STATE_HAS_VGPU_NVIDIA" = "1" ]; then
+            add_warn_note "Mode NVIDIA vGPU terdeteksi; pastikan profil lisensi/komputasi CUDA diizinkan oleh hypervisor."
+        fi
+        if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_DEV_NVIDIA_COUNT" -gt 0 ] && [ "$STATE_NVIDIA_RW_COUNT" -eq 0 ]; then
+            STATE_COMPATIBLE="0"
+            add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/nvidia* (cek grup video/render atau jalankan sebagai root)."
+        fi
+    elif [ "$STATE_HAS_AMD_DGPU" = "1" ] && { [ "$STATE_DEV_KFD" = "1" ] || [ "$STATE_DEV_DRI_RENDER_COUNT" -gt 0 ]; }; then
         STATE_TOPOLOGY_ID="T3"
-        STATE_TOPOLOGY_DESC="GPU AMD Diskrit + Device Node (OpenCL/ROCm)"
-    elif [ "$STATE_DEV_DRI_RENDER_COUNT" -gt 0 ] && [ "$STATE_HAS_VIRTUAL_GPU" = "0" ]; then
-        STATE_TOPOLOGY_ID="T3"
-        STATE_TOPOLOGY_DESC="DRI Render Node Ada (Vendor PCI Tersembunyi — butuh probe)"
+        STATE_TOPOLOGY_DESC="GPU AMD + Device Node (OpenCL/ROCm)"
+        if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_KFD_RW" = "0" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
+            STATE_COMPATIBLE="0"
+            add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/kfd maupun /dev/dri/renderD* (tambahkan ke grup video,render atau jalankan sebagai root)."
+        fi
     elif [ "$STATE_HAS_NVIDIA_PCI" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
         STATE_TOPOLOGY_DESC="GPU NVIDIA di PCI, Driver/Passthrough Belum Siap"
         STATE_COMPATIBLE="0"
-        add_blocker "PCI NVIDIA terdeteksi tetapi nvidia-smi / /dev/nvidia* belum aktif (pasang driver / --gpus all)."
-    elif [ "$STATE_HAS_AMD_PCI" = "1" ]; then
+        add_blocker "PCI NVIDIA terdeteksi tetapi nvidia-smi / /dev/nvidia* belum aktif (pasang driver NVIDIA atau aktifkan --gpus all)."
+    elif [ "$STATE_HAS_AMD_DGPU" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
         STATE_TOPOLOGY_DESC="GPU AMD di PCI, Device Node Belum Diteruskan"
         STATE_COMPATIBLE="0"
         add_blocker "PCI AMD terdeteksi tetapi /dev/kfd dan /dev/dri/renderD* kosong (pasang ROCm/OpenCL atau passthrough device)."
-    elif [ "$STATE_HAS_INTEL_PCI" = "1" ]; then
+    elif [ "$STATE_HAS_AMD_IGPU" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
-        STATE_TOPOLOGY_DESC="Intel GPU/iGPU Terdeteksi"
+        STATE_TOPOLOGY_DESC="AMD iGPU/APU Terdeteksi"
         if [ "$CFG_ALLOW_IGPU" = "1" ]; then
-            add_warn_note "Mode --allow-igpu aktif: performa & stabilitas Intel iGPU terbatas."
+            if [ "$STATE_DEV_KFD" = "0" ] && [ "$STATE_DEV_DRI_RENDER_COUNT" -eq 0 ]; then
+                STATE_COMPATIBLE="0"
+                add_blocker "AMD iGPU/APU terdeteksi, tetapi /dev/kfd dan /dev/dri/renderD* belum tersedia."
+            elif [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_KFD_RW" = "0" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
+                STATE_COMPATIBLE="0"
+                add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/kfd atau /dev/dri/renderD* (tambahkan ke grup video,render)."
+            else
+                add_warn_note "Mode --allow-igpu aktif pada AMD iGPU/APU; performa & dukungan pearlhash terbatas."
+            fi
         else
             STATE_COMPATIBLE="0"
-            add_blocker "Hanya GPU Intel (umumnya iGPU) terdeteksi; tidak optimal untuk pearlhash (gunakan --allow-igpu jika tetap ingin mencoba)."
+            add_blocker "Hanya AMD iGPU/APU terdeteksi (bukan dGPU); gunakan --allow-igpu jika tetap ingin mencoba."
+        fi
+    elif [ "$STATE_HAS_INTEL_PCI" = "1" ]; then
+        STATE_TOPOLOGY_ID="T4"
+        if [ "$STATE_HAS_INTEL_DGPU" = "1" ]; then
+            STATE_TOPOLOGY_DESC="Intel dGPU (Arc/Data Center) Terdeteksi"
+        else
+            STATE_TOPOLOGY_DESC="Intel iGPU Terdeteksi"
+        fi
+        if [ "$CFG_ALLOW_IGPU" = "1" ]; then
+            if [ "$STATE_DEV_DRI_RENDER_COUNT" -eq 0 ]; then
+                STATE_COMPATIBLE="0"
+                add_blocker "GPU Intel terdeteksi, tetapi /dev/dri/renderD* tidak tersedia (cek driver i915/xe)."
+            elif [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
+                STATE_COMPATIBLE="0"
+                add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/dri/renderD* (tambahkan ke grup video,render)."
+            else
+                add_warn_note "Mode --allow-igpu/--allow-intel aktif; pastikan driver OpenCL Intel terpasang & pearlhash didukung."
+            fi
+        else
+            STATE_COMPATIBLE="0"
+            if [ "$STATE_HAS_INTEL_DGPU" = "1" ]; then
+                add_blocker "GPU Intel Arc/dGPU terdeteksi; gunakan --allow-intel (atau --allow-igpu) jika ingin menguji dukungan pearlhash."
+            else
+                add_blocker "Hanya Intel iGPU terdeteksi; tidak optimal untuk pearlhash (pakai --allow-igpu jika tetap ingin mencoba)."
+            fi
+        fi
+    elif [ "$STATE_DEV_DXG" = "1" ]; then
+        STATE_TOPOLOGY_ID="T4"
+        STATE_TOPOLOGY_DESC="WSL2 / Hyper-V GPU-PV (/dev/dxg) Belum Terhubung ke CUDA/ROCm"
+        STATE_COMPATIBLE="0"
+        add_blocker "/dev/dxg terdeteksi (WSL2/GPU-PV), tetapi nvidia-smi / driver CUDA Linux belum aktif di dalam instance."
+    elif [ "$STATE_DEV_DRI_RENDER_COUNT" -gt 0 ] && [ "$STATE_HAS_VIRTUAL_GPU" = "0" ] && [ "$STATE_HAS_BMC_DISPLAY" = "0" ]; then
+        STATE_TOPOLOGY_ID="T3"
+        STATE_TOPOLOGY_DESC="DRI Render Node Ada (Vendor PCI Tersembunyi — butuh probe)"
+        if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
+            STATE_COMPATIBLE="0"
+            add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/dri/renderD* (tambahkan ke grup video,render)."
         fi
     else
         STATE_TOPOLOGY_ID="T5"
-        STATE_TOPOLOGY_DESC="CPU-only / Display Virtual (${STATE_ENV_TYPE})"
+        if [ "$STATE_HAS_BMC_DISPLAY" = "1" ] && [ "$STATE_HAS_VIRTUAL_GPU" = "0" ]; then
+            STATE_TOPOLOGY_DESC="CPU-only / BMC Display Saja (${STATE_ENV_TYPE})"
+        else
+            STATE_TOPOLOGY_DESC="CPU-only / Display Virtual (${STATE_ENV_TYPE})"
+        fi
         STATE_COMPATIBLE="0"
         add_blocker "Tidak ada GPU fisik NVIDIA/AMD siap pakai untuk algoritma GPU pearlhash."
     fi
 
-    if [ "$STATE_COMPATIBLE" = "0" ] && { [ "$STATE_ARCH" != "x86_64" ] || [ "$STATE_LIBC" = "musl" ]; }; then
+    if [ "$STATE_ARCH" != "x86_64" ] || [ "$STATE_LIBC" = "musl" ]; then
         STATE_TOPOLOGY_ID="T5"
-        [ "$STATE_LIBC" = "musl" ] && STATE_TOPOLOGY_DESC="Alpine / musl libc + $(printf '%s' "$STATE_GPU_SUMMARY" | cut -c1-40)"
+        if [ "$STATE_ARCH" != "x86_64" ]; then
+            STATE_TOPOLOGY_DESC="Arsitektur Tidak Didukung (${STATE_ARCH})"
+        else
+            STATE_TOPOLOGY_DESC="Alpine / musl libc + $(printf '%s' "$STATE_GPU_SUMMARY" | cut -c1-40)"
+        fi
+    fi
+
+    if [ "$STATE_HAS_EGPU" = "1" ]; then
+        add_warn_note "Perangkat PCIe terdeteksi bersifat removable/untrusted (kemungkinan eGPU Thunderbolt/USB4)."
     fi
 
     auto_choose_install_dir
@@ -1031,8 +1397,11 @@ auto_decide_execution_plan() {
         add_warn_note "Limit memori container (cgroup) kecil: ${STATE_CGROUP_LIMIT_MB} MiB."
     fi
 
+    STATE_SELECTED_POOL="$CFG_POOL"
     if [ "$CFG_ACTION" = "plan" ] || [ "$CFG_ACTION" = "check" ] || [ "$STATE_COMPATIBLE" = "1" ]; then
         auto_decide_pool
+    else
+        STATE_POOL_STATUS="dilewati (host tidak kompatibel)"
     fi
 
     if [ "$CFG_AUTO_DEPS" = "auto" ]; then
@@ -1052,9 +1421,17 @@ auto_decide_execution_plan() {
 
 auto_print_plan() {
     _verdict="\033[1;31mTIDAK KOMPATIBEL (STOP)\033[0m"
-    [ "$STATE_COMPATIBLE" = "1" ] && _verdict="\033[1;32mKOMPATIBEL (LANJUT)\033[0m"
+    if [ "$STATE_COMPATIBLE" = "1" ]; then
+        _verdict="\033[1;32mKOMPATIBEL (LANJUT)\033[0m"
+    fi
     _wdisplay="${CFG_WALLET} (${STATE_WALLET_SOURCE})"
-    [ -n "$CFG_NOCK_ADDR" ] && _wdisplay="${CFG_WALLET}+${CFG_NOCK_ADDR} (${STATE_WALLET_SOURCE})"
+    if [ -n "$CFG_NOCK_ADDR" ]; then
+        _wdisplay="${CFG_WALLET}+${CFG_NOCK_ADDR} (${STATE_WALLET_SOURCE})"
+    fi
+    _kfd_rw_lbl=""
+    if [ "$STATE_DEV_KFD" = "1" ]; then
+        if [ "$STATE_KFD_RW" = "1" ]; then _kfd_rw_lbl=" (rw)"; else _kfd_rw_lbl=" (no-rw)"; fi
+    fi
 
     _rule="──────────────────────────────────────────────────────────────────────────"
     printf '\n\033[1;34m%s\033[0m\n' "$_rule" >&2
@@ -1077,7 +1454,7 @@ auto_print_plan() {
     fi
 
     printf '\n\033[1m[SISTEM & RUNTIME]\033[0m\n' >&2
-    printf '  User / Priv  : %s (uid=%s) | %s\n' "$STATE_USER" "$STATE_UID" "$STATE_SUDO_INFO" >&2
+    printf '  User / Priv  : %s (uid=%s) | %s | grup: %s\n' "$STATE_USER" "$STATE_UID" "$STATE_SUDO_INFO" "$STATE_USER_GROUPS" >&2
     printf '  OS / Kernel  : %s (id=%s) | %s | kernel %s\n' "$STATE_OS_NAME" "$STATE_OS_ID" "$STATE_ARCH" "$STATE_KERNEL" >&2
     printf '  Env / Init   : %s | PID1=%s\n' "$STATE_ENV_TYPE" "$STATE_INIT_SYS" >&2
     printf '  Uptime/Load  : up %s | load %s\n' "$STATE_UPTIME_STR" "$STATE_LOAD_STR" >&2
@@ -1090,10 +1467,12 @@ auto_print_plan() {
     printf '  RAM          : %s total | %s terpakai (%s%%) | %s bebas\n' \
         "$(fmt_kb "$STATE_MEM_TOTAL_KB")" "$(fmt_kb "$STATE_MEM_USED_KB")" "$STATE_MEM_PCT" "$(fmt_kb "$STATE_MEM_AVAIL_KB")" >&2
     _swap_used=$(( STATE_SWAP_TOTAL_KB - STATE_SWAP_FREE_KB ))
-    [ "$_swap_used" -lt 0 ] && _swap_used=0
+    if [ "$_swap_used" -lt 0 ]; then _swap_used=0; fi
     printf '  Swap         : %s total | %s terpakai | %s bebas\n' \
         "$(fmt_kb "$STATE_SWAP_TOTAL_KB")" "$(fmt_kb "$_swap_used")" "$(fmt_kb "$STATE_SWAP_FREE_KB")" >&2
-    [ -n "$STATE_CGROUP_LIMIT_MB" ] && printf '  Cgroup Mem   : limit %s MiB\n' "$STATE_CGROUP_LIMIT_MB" >&2
+    if [ -n "$STATE_CGROUP_LIMIT_MB" ]; then
+        printf '  Cgroup Mem   : limit %s MiB\n' "$STATE_CGROUP_LIMIT_MB" >&2
+    fi
 
     printf '\n\033[1m[DISK & MOUNT]\033[0m\n' >&2
     if [ -n "$STATE_DISK_REPORT" ]; then
@@ -1106,8 +1485,13 @@ auto_print_plan() {
 
     printf '\n\033[1m[GPU & AKSELERATOR]\033[0m\n' >&2
     printf '  Ringkasan    : %s\n' "$STATE_GPU_SUMMARY" >&2
-    printf '  DevNodes     : /dev/nvidia*=%s | /dev/dri/renderD*=%s | /dev/kfd=%s\n' \
-        "$STATE_DEV_NVIDIA_COUNT" "$STATE_DEV_DRI_RENDER_COUNT" "$STATE_DEV_KFD" >&2
+    printf '  DevNodes     : /dev/nvidia*=%s (rw=%s) | /dev/dri/renderD*=%s (rw=%s) | /dev/kfd=%s%s | /dev/dxg=%s\n' \
+        "$STATE_DEV_NVIDIA_COUNT" "$STATE_NVIDIA_RW_COUNT" \
+        "$STATE_DEV_DRI_RENDER_COUNT" "$STATE_RENDER_RW_COUNT" \
+        "$STATE_DEV_KFD" "$_kfd_rw_lbl" "$STATE_DEV_DXG" >&2
+    if [ "$STATE_HAS_TB_DEVICE" = "1" ]; then
+        printf '  Thunderbolt  : perangkat eksternal terhubung (cek kemungkinan eGPU)\n' >&2
+    fi
     if [ -n "$STATE_PCI_GPU_LINES" ]; then
         printf '  PCI Class 03 :\n' >&2
         printf '%s\n' "$STATE_PCI_GPU_LINES" | while IFS= read -r _p; do
@@ -1126,8 +1510,18 @@ auto_print_plan() {
             printf '    - %s\n' "$_n" >&2
         done
     fi
-    [ -n "$STATE_ROCM_DETAIL" ]   && printf '  rocm-smi     : %s\n' "$STATE_ROCM_DETAIL" >&2
-    [ -n "$STATE_OPENCL_DETAIL" ] && printf '  OpenCL       : %s\n' "$(printf '%s' "$STATE_OPENCL_DETAIL" | tr '\n' '; ')" >&2
+    if [ -n "$STATE_NVIDIA_MIG_INFO" ]; then
+        printf '  NVIDIA MIG   : %s\n' "$STATE_NVIDIA_MIG_INFO" >&2
+    fi
+    if [ -n "$STATE_NVIDIA_VIRT_MODE" ]; then
+        printf '  NVIDIA Virt  : %s\n' "$STATE_NVIDIA_VIRT_MODE" >&2
+    fi
+    if [ -n "$STATE_ROCM_DETAIL" ]; then
+        printf '  rocm-smi     : %s\n' "$STATE_ROCM_DETAIL" >&2
+    fi
+    if [ -n "$STATE_OPENCL_DETAIL" ]; then
+        printf '  OpenCL       : %s\n' "$(printf '%s' "$STATE_OPENCL_DETAIL" | tr '\n' '; ')" >&2
+    fi
 
     printf '\n\033[1m[JARINGAN, TOOLS & RENCANA MINING]\033[0m\n' >&2
     printf '  IP / DNS     : %s | DNS: %s\n' "$STATE_LOCAL_IP" "$STATE_DNS_SERVERS" >&2
@@ -1173,7 +1567,9 @@ validate_wallet_and_mode() {
     fi
 
     STATE_FULL_WALLET="$CFG_WALLET"
-    [ -n "$CFG_NOCK_ADDR" ] && STATE_FULL_WALLET="${STATE_FULL_WALLET}+${CFG_NOCK_ADDR}"
+    if [ -n "$CFG_NOCK_ADDR" ]; then
+        STATE_FULL_WALLET="${STATE_FULL_WALLET}+${CFG_NOCK_ADDR}"
+    fi
     case "$CFG_MODE" in
         pps)  STATE_FULL_WALLET="pps:${STATE_FULL_WALLET}" ;;
         solo) STATE_FULL_WALLET="solo:${STATE_FULL_WALLET}" ;;
@@ -1182,16 +1578,16 @@ validate_wallet_and_mode() {
 
 # [4] Provisioning Engine
 pkg_install_minimal_deps() {
-    [ "$CFG_AUTO_DEPS" = "1" ] || return 0
+    if [ "$CFG_AUTO_DEPS" != "1" ]; then return 0; fi
     _need=""
-    command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1 || _need="${_need} curl"
-    command -v tar >/dev/null 2>&1  || _need="${_need} tar"
-    command -v gzip >/dev/null 2>&1 || _need="${_need} gzip"
-    command -v lspci >/dev/null 2>&1 || _need="${_need} pciutils"
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then _need="${_need} curl"; fi
+    if ! command -v tar >/dev/null 2>&1; then _need="${_need} tar"; fi
+    if ! command -v gzip >/dev/null 2>&1; then _need="${_need} gzip"; fi
+    if ! command -v lspci >/dev/null 2>&1; then _need="${_need} pciutils"; fi
     if [ "$STATE_HAS_AMD_PCI" = "1" ] && ! command -v clinfo >/dev/null 2>&1; then
         _need="${_need} clinfo"
     fi
-    [ -n "$_need" ] || return 0
+    if [ -z "$_need" ]; then return 0; fi
 
     log_info "Memasang utilitas dasar:${_need} (${STATE_PKG_MGR})..."
     case "$STATE_DISTRO" in
@@ -1254,6 +1650,9 @@ archive_verify_tgz() {
 
 miner_provision_binary() {
     mkdir -p "$STATE_RUNTIME_DIR" "$STATE_INSTALL_DIR" || die "Gagal membuat direktori: $STATE_INSTALL_DIR"
+    if [ "$STATE_UNPRIVILEGED" = "1" ]; then
+        chmod 700 "$STATE_RUNTIME_DIR" 2>/dev/null || true
+    fi
     dir_probe_exec_write "$STATE_INSTALL_DIR" || die "Direktori '$STATE_INSTALL_DIR' tidak bisa ditulis atau di-mount noexec."
 
     _mb="$(dir_avail_mb "$STATE_INSTALL_DIR")"
@@ -1307,8 +1706,8 @@ miner_probe_devices() {
         die "Binary gagal dieksekusi saat probe perangkat."
     fi
 
-    _gpu_hits="$(grep -ciE 'GPU[[:space:]]*[0-9]|GeForce|RTX|GTX|Tesla|Quadro|Radeon|AMD|NVIDIA|Device[[:space:]]*#' "$_probe_out" 2>/dev/null || true)"
-    is_uint "$_gpu_hits" || _gpu_hits="0"
+    _gpu_hits="$(grep -ciE 'GPU[[:space:]]*[0-9]|GeForce|RTX|GTX|Tesla|Quadro|Radeon|AMD|NVIDIA|Arc|Device[[:space:]]*#' "$_probe_out" 2>/dev/null || true)"
+    if ! is_uint "$_gpu_hits"; then _gpu_hits="0"; fi
     STATE_DEVICE_PROBE_COUNT="$_gpu_hits"
 
     if grep -qiE 'no gpu|0 gpu|no devices|no opencl platforms|cuda driver version is insufficient' "$_probe_out" 2>/dev/null || [ "$_gpu_hits" -eq 0 ]; then
@@ -1325,17 +1724,21 @@ proc_is_pid_alive() {
     _chk_pid="$1"
     is_uint "$_chk_pid" || return 1
     if [ -r "/proc/${_chk_pid}/status" ]; then
-        grep -Eq '^State:[[:space:]]+Z' "/proc/${_chk_pid}/status" 2>/dev/null && return 1
+        if grep -Eq '^State:[[:space:]]+Z' "/proc/${_chk_pid}/status" 2>/dev/null; then
+            return 1
+        fi
         return 0
     fi
-    [ -d "/proc/${_chk_pid}" ] && return 0
-    kill -0 "$_chk_pid" 2>/dev/null && return 0
+    if [ -d "/proc/${_chk_pid}" ]; then return 0; fi
+    if kill -0 "$_chk_pid" 2>/dev/null; then return 0; fi
     return 1
 }
 
 proc_pid_owner_uid() {
     _opid="$1"
-    [ -r "/proc/${_opid}/status" ] && awk '/^Uid:/ {print $2; exit}' "/proc/${_opid}/status" 2>/dev/null || true
+    if [ -r "/proc/${_opid}/status" ]; then
+        awk '/^Uid:/ {print $2; exit}' "/proc/${_opid}/status" 2>/dev/null || true
+    fi
 }
 
 proc_read_alive_pid() {
@@ -1352,10 +1755,10 @@ proc_read_alive_pid() {
 
 proc_terminate_pids() {
     _pids="$1"
-    [ -n "$_pids" ] || return 0
+    if [ -z "$_pids" ]; then return 0; fi
     _uniq=""
     for _tp in $_pids; do
-        is_uint "$_tp" || continue
+        if ! is_uint "$_tp"; then continue; fi
         case " $_uniq " in *" $_tp "*) continue ;; esac
         if [ "$STATE_UNPRIVILEGED" = "1" ] && proc_is_pid_alive "$_tp"; then
             _ouid="$(proc_pid_owner_uid "$_tp")"
@@ -1366,16 +1769,16 @@ proc_terminate_pids() {
         fi
         _uniq="$_uniq $_tp"
     done
-    [ -n "$_uniq" ] || return 0
+    if [ -z "$_uniq" ]; then return 0; fi
 
     for _tp in $_uniq; do kill "$_tp" 2>/dev/null || true; done
     _i=0
     while [ "$_i" -lt 10 ]; do
         _alive=""
         for _tp in $_uniq; do
-            proc_is_pid_alive "$_tp" && _alive="$_alive $_tp" || true
+            if proc_is_pid_alive "$_tp"; then _alive="$_alive $_tp"; fi
         done
-        [ -z "$_alive" ] && return 0
+        if [ -z "$_alive" ]; then return 0; fi
         sleep_brief
         _i=$((_i + 1))
     done
@@ -1383,7 +1786,7 @@ proc_terminate_pids() {
     for _tp in ${_alive:-}; do kill -9 "$_tp" 2>/dev/null || true; done
     sleep_brief
     for _tp in $_uniq; do
-        proc_is_pid_alive "$_tp" && return 1 || true
+        if proc_is_pid_alive "$_tp"; then return 1; fi
     done
     return 0
 }
@@ -1391,14 +1794,14 @@ proc_terminate_pids() {
 proc_match_miner_pids() {
     _wk="$1"
     for _pd in /proc/[0-9]*; do
-        [ -s "${_pd}/cmdline" ] || continue
+        if [ ! -s "${_pd}/cmdline" ]; then continue; fi
         _cpid="${_pd#/proc/}"
-        [ "$_cpid" != "$$" ] || continue
-        [ "$STATE_UNPRIVILEGED" = "1" ] && [ ! -O "$_pd" ] && continue
+        if [ "$_cpid" = "$$" ]; then continue; fi
+        if [ "$STATE_UNPRIVILEGED" = "1" ] && [ ! -O "$_pd" ]; then continue; fi
         _cmd="$(tr '\000' ' ' < "${_pd}/cmdline" 2>/dev/null || true) "
         case "$_cmd" in
             *"SRBMiner-MULTI"*" --worker ${_wk} "*)
-                proc_is_pid_alive "$_cpid" && printf '%s\n' "$_cpid" || true ;;
+                if proc_is_pid_alive "$_cpid"; then printf '%s\n' "$_cpid"; fi ;;
         esac
     done
 }
@@ -1406,13 +1809,14 @@ proc_match_miner_pids() {
 proc_match_watchdog_pids() {
     _wds="$1"
     for _pd in /proc/[0-9]*; do
-        [ -s "${_pd}/cmdline" ] || continue
+        if [ ! -s "${_pd}/cmdline" ]; then continue; fi
         _cpid="${_pd#/proc/}"
-        [ "$_cpid" != "$$" ] || continue
-        [ "$STATE_UNPRIVILEGED" = "1" ] && [ ! -O "$_pd" ] && continue
+        if [ "$_cpid" = "$$" ]; then continue; fi
+        if [ "$STATE_UNPRIVILEGED" = "1" ] && [ ! -O "$_pd" ]; then continue; fi
         _cmd="$(tr '\000' ' ' < "${_pd}/cmdline" 2>/dev/null || true)"
         case "$_cmd" in
-            *"$_wds"*) proc_is_pid_alive "$_cpid" && printf '%s\n' "$_cpid" || true ;;
+            *"$_wds"*)
+                if proc_is_pid_alive "$_cpid"; then printf '%s\n' "$_cpid"; fi ;;
         esac
     done
 }
@@ -1422,9 +1826,9 @@ proc_stop_worker() {
     _w_targets=""
     for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
         _wp="$(proc_read_alive_pid "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.pid" || true)"
-        [ -n "$_wp" ] && _w_targets="$_w_targets $_wp"
+        if [ -n "$_wp" ]; then _w_targets="$_w_targets $_wp"; fi
         _ws="$(proc_match_watchdog_pids "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.sh" | tr '\n' ' ' || true)"
-        [ -n "$_ws" ] && _w_targets="$_w_targets $_ws"
+        if [ -n "$_ws" ]; then _w_targets="$_w_targets $_ws"; fi
     done
     if [ -n "$_w_targets" ]; then
         log_info "Menghentikan watchdog untuk worker '${STATE_WORKER_SAFE}'..."
@@ -1437,10 +1841,10 @@ proc_stop_worker() {
     _m_targets=""
     for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
         _mp="$(proc_read_alive_pid "${_rdir}/srbminer_${STATE_WORKER_SAFE}.pid" || true)"
-        [ -n "$_mp" ] && _m_targets="$_m_targets $_mp"
+        if [ -n "$_mp" ]; then _m_targets="$_m_targets $_mp"; fi
     done
     _ms="$(proc_match_miner_pids "$STATE_WORKER_SAFE" | tr '\n' ' ' || true)"
-    [ -n "$_ms" ] && _m_targets="$_m_targets $_ms"
+    if [ -n "$_ms" ]; then _m_targets="$_m_targets $_ms"; fi
     if [ -n "$_m_targets" ]; then
         log_info "Menghentikan SRBMiner-MULTI untuk worker '${STATE_WORKER_SAFE}'..."
         proc_terminate_pids "$_m_targets" || _rc=1
@@ -1510,7 +1914,7 @@ test_verify_runtime() {
 }
 
 watchdog_start_daemon() {
-    [ "$CFG_WATCHDOG" = "1" ] || return 0
+    if [ "$CFG_WATCHDOG" != "1" ]; then return 0; fi
     log_info "Menjalankan watchdog supervisor (${STATE_WATCHDOG_PID_FILE})..."
     cat << WDSCRIPT > "$STATE_WATCHDOG_SCRIPT"
 #!/bin/sh
@@ -1519,7 +1923,9 @@ trap 'rm -f "${STATE_WATCHDOG_PID_FILE}" 2>/dev/null || true; exit 0' INT TERM
 wd_pid_alive() {
     [ -n "\$1" ] && kill -0 "\$1" 2>/dev/null || return 1
     if [ -r "/proc/\$1/status" ]; then
-        grep -Eq '^State:[[:space:]]+Z' "/proc/\$1/status" 2>/dev/null && return 1
+        if grep -Eq '^State:[[:space:]]+Z' "/proc/\$1/status" 2>/dev/null; then
+            return 1
+        fi
     fi
     return 0
 }
@@ -1530,7 +1936,9 @@ _win_start="\$(date +%s 2>/dev/null || echo 0)"
 while :; do
     sleep 5
     _mpid=""
-    [ -f "${CFG_PID_FILE}" ] && _mpid="\$(cat "${CFG_PID_FILE}" 2>/dev/null || true)"
+    if [ -f "${CFG_PID_FILE}" ]; then
+        _mpid="\$(cat "${CFG_PID_FILE}" 2>/dev/null || true)"
+    fi
     if ! wd_pid_alive "\$_mpid"; then
         _now="\$(date +%s 2>/dev/null || echo 0)"
         if [ "\$_now" -gt 0 ] 2>/dev/null && [ "\$_win_start" -gt 0 ] 2>/dev/null; then
@@ -1583,7 +1991,9 @@ MANIFEST
 
 print_ready_banner() {
     _wd_label="off"
-    [ "$CFG_WATCHDOG" = "1" ] && [ -n "$STATE_WATCHDOG_PID" ] && _wd_label="ACTIVE (PID $STATE_WATCHDOG_PID)"
+    if [ "$CFG_WATCHDOG" = "1" ] && [ -n "$STATE_WATCHDOG_PID" ]; then
+        _wd_label="ACTIVE (PID $STATE_WATCHDOG_PID)"
+    fi
     _rule="──────────────────────────────────────────────────────────────────────────"
 
     printf '\n\033[1;36m%s\033[0m\n' "$_rule"
@@ -1606,9 +2016,9 @@ cmd_status() {
     _any=0
     _seen=""
     for _rdir in /tmp "$STATE_RUNTIME_DIR" /tmp/miner_rt_*; do
-        [ -d "$_rdir" ] || continue
+        if [ ! -d "$_rdir" ]; then continue; fi
         for _pf in "${_rdir}"/srbminer_*.pid; do
-            [ -f "$_pf" ] || continue
+            if [ ! -f "$_pf" ]; then continue; fi
             case "$_pf" in */srbminer_wd_*.pid) continue ;; esac
             case " $_seen " in *" $_pf "*) continue ;; esac
             _seen="$_seen $_pf"
@@ -1620,7 +2030,7 @@ cmd_status() {
             fi
         done
         for _wpf in "${_rdir}"/srbminer_wd_*.pid; do
-            [ -f "$_wpf" ] || continue
+            if [ ! -f "$_wpf" ]; then continue; fi
             case " $_seen " in *" $_wpf "*) continue ;; esac
             _seen="$_seen $_wpf"
             _wk="${_wpf##*srbminer_wd_}"
@@ -1631,7 +2041,7 @@ cmd_status() {
             fi
         done
     done
-    [ "$_any" -eq 1 ] && return 0
+    if [ "$_any" -eq 1 ]; then return 0; fi
     log_warn "STOPPED (tidak ada instance miner/watchdog aktif)"
     return 1
 }
@@ -1640,25 +2050,28 @@ cmd_stop() {
     if [ "$CFG_STOP_ALL" = "1" ]; then
         _workers=""
         for _rdir in /tmp "$STATE_RUNTIME_DIR" /tmp/miner_rt_*; do
-            [ -d "$_rdir" ] || continue
+            if [ ! -d "$_rdir" ]; then continue; fi
             for _mf in "${_rdir}"/miner_manifest_*.env; do
-                [ -f "$_mf" ] || continue
+                if [ ! -f "$_mf" ]; then continue; fi
                 _wk="${_mf##*miner_manifest_}"; _wk="${_wk%.env}"
                 case " $_workers " in *" $_wk "*) ;; *) _workers="$_workers $_wk" ;; esac
             done
             for _pf in "${_rdir}"/srbminer_*.pid; do
-                [ -f "$_pf" ] || continue
+                if [ ! -f "$_pf" ]; then continue; fi
                 case "$_pf" in */srbminer_wd_*.pid) continue ;; esac
                 _wk="${_pf##*srbminer_}"; _wk="${_wk%.pid}"
                 case " $_workers " in *" $_wk "*) ;; *) _workers="$_workers $_wk" ;; esac
             done
             for _wpf in "${_rdir}"/srbminer_wd_*.pid; do
-                [ -f "$_wpf" ] || continue
+                if [ ! -f "$_wpf" ]; then continue; fi
                 _wk="${_wpf##*srbminer_wd_}"; _wk="${_wk%.pid}"
                 case " $_workers " in *" $_wk "*) ;; *) _workers="$_workers $_wk" ;; esac
             done
         done
-        [ -n "$_workers" ] || { log_warn "Tidak ada instance yang ditemukan."; return 0; }
+        if [ -z "$_workers" ]; then
+            log_warn "Tidak ada instance yang ditemukan."
+            return 0
+        fi
         _fail=0
         for _w in $_workers; do
             STATE_WORKER_SAFE="$_w"
@@ -1676,9 +2089,9 @@ cmd_stop() {
         _found=""
         _cnt=0
         for _rdir in /tmp "$STATE_RUNTIME_DIR" /tmp/miner_rt_*; do
-            [ -d "$_rdir" ] || continue
+            if [ ! -d "$_rdir" ]; then continue; fi
             for _pf in "${_rdir}"/srbminer_*.pid "${_rdir}"/srbminer_wd_*.pid; do
-                [ -f "$_pf" ] || continue
+                if [ ! -f "$_pf" ]; then continue; fi
                 proc_read_alive_pid "$_pf" >/dev/null 2>&1 || continue
                 case "$_pf" in
                     */srbminer_wd_*.pid) _wk="${_pf##*srbminer_wd_}" ;;
@@ -1727,7 +2140,7 @@ cmd_run() {
 # [7] Entrypoint
 main() {
     parse_args "$@"
-    [ "$CFG_DEBUG" = "1" ] && set -x || true
+    if [ "$CFG_DEBUG" = "1" ]; then set -x; fi
     sys_init_runtime_paths
 
     case "$CFG_ACTION" in
@@ -1739,7 +2152,7 @@ main() {
         check)
             auto_decide_execution_plan
             auto_print_plan
-            [ "$STATE_COMPATIBLE" = "1" ] && exit 0 || exit 2
+            if [ "$STATE_COMPATIBLE" = "1" ]; then exit 0; else exit 2; fi
             ;;
         run)     cmd_run ;;
         *)       die "Action internal tidak valid: $CFG_ACTION" ;;
