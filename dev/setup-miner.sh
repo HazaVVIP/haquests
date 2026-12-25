@@ -1,5 +1,5 @@
 #!/bin/sh
-# setup-miner.sh v2.0.0 - Autonomous Cross-Distro Hybrid GPU (Pearl) / CPU (XMR) Miner Engine (POSIX sh)
+# setup-miner.sh v2.1.0 - Autonomous Cross-Distro Hybrid GPU (Pearl) / CPU (XMR) Miner Engine (POSIX sh)
 
 if [ "${_SETUP_MINER_SUBSHELL:-0}" != "1" ]; then
     _is_sourced=0
@@ -30,7 +30,7 @@ set -eu
 
 # [0] Global Configuration & Runtime State
 SCRIPT_NAME="${0##*/}"
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.1.0"
 
 DEFAULT_WALLET="prl1plssdy0svhpyc0zg5sqeeg2q7aup95050c5dn5hvv8qpygewrrrwqfkak9x"
 DEFAULT_XMR_WALLET="48t3TCMUH2ZGxVERP5ThUT43U7JCMXLk4aFgt2sMLtqU7EU5S7YqH2P2Aiwps1KmYwXkRcgCowa6ARe3EaQ77dAR9PR7RGM"
@@ -62,6 +62,9 @@ CFG_XMRIG_SHA256="${XMRIG_SHA256:-}"
 CFG_INSTALL_DIR="${INSTALL_DIR:-auto}"
 CFG_AUTO_DEPS="${AUTO_DEPS:-auto}"
 CFG_WATCHDOG="${WATCHDOG:-auto}"
+CFG_AUTOSTART="${AUTOSTART:-auto}"               # auto | 1 | 0
+CFG_AUTOSTART_METHOD="${AUTOSTART_METHOD:-auto}" # auto | systemd | systemd-user | openrc | rc-local | cron | none
+CFG_DISABLE_AUTOSTART="0"
 CFG_FOREGROUND="${FOREGROUND:-0}"
 CFG_SKIP_SELFTEST="${SKIP_SELFTEST:-0}"
 CFG_ALLOW_IGPU="${ALLOW_IGPU:-0}"
@@ -77,6 +80,9 @@ STATE_CUSTOM_LOG="0"
 STATE_CUSTOM_ERR="0"
 STATE_UNPRIVILEGED="0"
 STATE_RUNTIME_DIR="/tmp"
+STATE_DATA_DIR="/var/lib/srbminer"
+STATE_DATA_VOLATILE="0"
+STATE_INSTALL_VOLATILE="0"
 STATE_DISTRO="unknown"
 STATE_PKG_MGR="none"
 STATE_UID="0"
@@ -90,6 +96,7 @@ STATE_OS_NAME="unknown"
 STATE_OS_ID="unknown"
 STATE_ENV_TYPE="Bare-metal"
 STATE_ENV_IS_VIRT="0"
+STATE_ENV_IS_CONTAINER="0"
 STATE_UPTIME_STR="-"
 STATE_LOAD_STR="-"
 STATE_CPU_MODEL="unknown"
@@ -170,6 +177,7 @@ STATE_XMR_THREADS_RESOLVED="0"
 STATE_FULL_WALLET=""
 STATE_WORKER_SAFE=""
 STATE_RUNNER_SCRIPT=""
+STATE_BOOT_SCRIPT=""
 CFG_PID_FILE=""
 STATE_WATCHDOG_PID_FILE=""
 STATE_WATCHDOG_SCRIPT=""
@@ -178,6 +186,13 @@ STATE_MINER_PID=""
 STATE_WATCHDOG_PID=""
 STATE_SELFTEST_STATUS="SKIPPED"
 STATE_DEVICE_PROBE_COUNT="0"
+STATE_AUTOSTART_METHOD="none"
+STATE_AUTOSTART_REF="-"
+STATE_AUTOSTART_STATUS="off"
+STATE_AUTOSTART_NOTE=""
+STATE_AUTOSTART_INSTALLED="0"
+STATE_HUGEPAGES_PERSIST="0"
+STATE_SERVICE_MANAGED="0"
 CLEANUP_FILES=""
 
 if [ -n "${WALLET:-}" ]; then STATE_WALLET_SOURCE="env"; fi
@@ -233,6 +248,10 @@ sanitize_id() {
     _raw="$1"
     _clean="$(printf '%s' "$_raw" | tr -c 'A-Za-z0-9_-' '_' | sed 's/^_*//; s/_*$//')"
     if [ -n "$_clean" ]; then printf '%s' "$_clean"; else printf 'rig1'; fi
+}
+
+sh_quote() {
+    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
 fmt_kb() {
@@ -300,11 +319,12 @@ Default Wallets:
   CPU (Monero / XMR): $DEFAULT_XMR_WALLET
 
 Lifecycle:
-  (default)                  Sensor -> validasi -> pilih engine (GPU/CPU) -> pasang/unduh -> probe -> run -> selftest -> watchdog
-  --plan, --dry-run          Tampilkan spesifikasi lengkap, klasifikasi GPU, & rencana engine tanpa mengubah sistem
+  (default)                  Sensor -> validasi -> pilih engine -> pasang -> probe -> run -> selftest -> autostart/watchdog
+  --plan, --dry-run          Tampilkan spesifikasi lengkap, klasifikasi GPU, & rencana engine/autostart tanpa mengubah sistem
   --check-only               Cek kelayakan mesin; exit 0 jika kompatibel (GPU atau fallback CPU), exit 2 jika tidak
-  --status                   Cek instance miner (SRBMiner-MULTI / XMRig) & watchdog yang dikelola script ini
-  --stop [--all]             Hentikan watchdog & miner
+  --status                   Cek instance miner, watchdog, & status auto-start boot yang dikelola script ini
+  --stop [--all]             Hentikan service/watchdog/miner (tambahkan --disable-autostart untuk hapus boot)
+  --disable-autostart        Hapus konfigurasi auto-start boot (alias: --remove-autostart)
   -h, --help                 Tampilkan bantuan
   -v, --version              Tampilkan versi
 
@@ -335,7 +355,7 @@ Options - CPU Monero / XMR (juga bisa lewat ENV):
       --xmr-threads N        Jumlah thread CPU XMR (default: 0 = auto) [ENV: XMR_THREADS]
       --xmr-max-hint PCT     Batas persentase thread CPU (1-100, default: $CFG_XMR_MAX_HINT) [ENV: XMR_MAX_HINT]
       --xmr-donate PCT       Persentase donasi XMRig (default: $CFG_XMR_DONATE) [ENV: XMR_DONATE]
-      --xmr-hugepages        Aktifkan optimasi vm.nr_hugepages jika root/sudo
+      --xmr-hugepages        Aktifkan & persistensi vm.nr_hugepages jika root
       --no-xmr-hugepages     Lewati pengaturan hugepages
       --xmrig-ver VER        Versi XMRig (default: $CFG_XMRIG_VER) [ENV: XMRIG_VER]
       --xmrig-url URL        Override URL arsip Linux tar.gz XMRig [ENV: XMRIG_URL]
@@ -343,12 +363,15 @@ Options - CPU Monero / XMR (juga bisa lewat ENV):
 
 Options - Umum:
   -W, --worker NAME          Nama worker (default: hostname) [ENV: WORKER]
-      --install-dir DIR      Lokasi ekstrak miner (default: auto) [ENV: INSTALL_DIR]
+      --autostart            Aktifkan auto-start saat boot/reboot (default: auto di background) [ENV: AUTOSTART]
+      --no-autostart         Nonaktifkan auto-start saat boot/reboot
+      --autostart-method M   auto | systemd | systemd-user | openrc | rc-local | cron | none [ENV: AUTOSTART_METHOD]
+      --install-dir DIR      Lokasi ekstrak miner (default: auto persisten) [ENV: INSTALL_DIR]
       --auto-deps            Otomatis pasang utilitas dasar (root + apt/dnf/pacman/zypper)
       --no-auto-deps         Lewati instalasi utilitas OS
       --watchdog             Aktifkan watchdog supervisor (default: auto di background)
       --no-watchdog          Nonaktifkan watchdog supervisor
-      --foreground           Jalankan di foreground (mematikan watchdog)
+      --foreground           Jalankan di foreground (mematikan watchdog & autostart)
       --skip-selftest        Lewati cek log awal setelah launch
       --log-file PATH        Path file log miner [ENV: LOG_FILE]
       --err-log PATH         Path file log watchdog/error [ENV: ERR_LOG]
@@ -363,6 +386,7 @@ parse_args() {
             --check-only)       CFG_ACTION="check"; shift ;;
             --status)           CFG_ACTION="status"; shift ;;
             --stop)             CFG_ACTION="stop"; shift ;;
+            --disable-autostart|--remove-autostart) CFG_DISABLE_AUTOSTART="1"; shift ;;
             --all)              CFG_STOP_ALL="1"; shift ;;
             -h|--help)          CFG_ACTION="help"; shift ;;
             -v|--version)       CFG_ACTION="version"; shift ;;
@@ -456,6 +480,12 @@ parse_args() {
             --sha256=*)         CFG_MINER_SHA256="${1#*=}"; shift ;;
             --auto-deps)        CFG_AUTO_DEPS="1"; shift ;;
             --no-auto-deps)     CFG_AUTO_DEPS="0"; shift ;;
+            --autostart)        CFG_AUTOSTART="1"; shift ;;
+            --no-autostart)     CFG_AUTOSTART="0"; shift ;;
+            --autostart-method)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan nilai (auto|systemd|systemd-user|openrc|rc-local|cron|none)."
+                CFG_AUTOSTART_METHOD="$2"; shift 2 ;;
+            --autostart-method=*) CFG_AUTOSTART_METHOD="${1#*=}"; shift ;;
             --watchdog)         CFG_WATCHDOG="1"; shift ;;
             --no-watchdog)      CFG_WATCHDOG="0"; shift ;;
             --foreground)       CFG_FOREGROUND="1"; shift ;;
@@ -480,10 +510,54 @@ parse_args() {
         auto|gpu|cpu) ;;
         *) die "Nilai --engine tidak valid: '$CFG_ENGINE' (pilih: auto, gpu, cpu)." ;;
     esac
+    case "$CFG_AUTOSTART" in
+        auto|1|0) ;;
+        *) die "Nilai AUTOSTART tidak valid: '$CFG_AUTOSTART' (pilih: auto, 1, 0)." ;;
+    esac
+    case "$CFG_AUTOSTART_METHOD" in
+        auto|systemd|systemd-user|openrc|rc-local|cron|none) ;;
+        *) die "Nilai --autostart-method tidak valid: '$CFG_AUTOSTART_METHOD'." ;;
+    esac
+    if [ "$CFG_ACTION" = "run" ] && [ "$CFG_DISABLE_AUTOSTART" = "1" ]; then
+        CFG_ACTION="disable_autostart"
+    fi
     is_uint "$CFG_XMR_THREADS" || die "Nilai --xmr-threads harus berupa angka bulat >= 0."
     is_uint "$CFG_XMR_MAX_HINT" && [ "$CFG_XMR_MAX_HINT" -ge 1 ] && [ "$CFG_XMR_MAX_HINT" -le 100 ] || \
         die "Nilai --xmr-max-hint harus antara 1 dan 100."
     is_uint "$CFG_XMR_DONATE" || die "Nilai --xmr-donate harus berupa angka bulat >= 0."
+}
+
+dir_mount_info() {
+    _cp="$1"
+    while [ ! -e "$_cp" ] && [ "$_cp" != "/" ]; do
+        _cp="$(dirname "$_cp")"
+    done
+    _mp="$(df -Pk "$_cp" 2>/dev/null | awk 'NR>=2 && $(NF-1) ~ /%$/ {print $NF; exit}' || true)"
+    if [ -z "$_mp" ]; then _mp="/"; fi
+    _mmeta="$(awk -v mp="$_mp" '$2 == mp {fst=$3; opt=$4} END {if (fst) print fst "|" opt}' /proc/mounts 2>/dev/null || true)"
+    printf '%s|%s' "$_mp" "${_mmeta:-unknown|}"
+}
+
+dir_mount_is_noexec() {
+    _opts="$(dir_mount_info "$1" | cut -d'|' -f3)"
+    case ",${_opts}," in
+        *,noexec,*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+dir_is_volatile() {
+    _fst="$(dir_mount_info "$1" | cut -d'|' -f2)"
+    case "$_fst" in
+        tmpfs|ramfs) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+dir_is_writable_or_creatable() {
+    _anc="$1"
+    while [ ! -e "$_anc" ] && [ "$_anc" != "/" ]; do _anc="$(dirname "$_anc")"; done
+    [ -w "$_anc" ]
 }
 
 sys_init_runtime_paths() {
@@ -493,7 +567,15 @@ sys_init_runtime_paths() {
     if [ "$STATE_UID" -eq 0 ]; then
         STATE_UNPRIVILEGED="0"
         STATE_SUDO_INFO="root (penuh)"
-        STATE_RUNTIME_DIR="/tmp"
+        if [ -d /run ] && [ -w /run ]; then
+            STATE_RUNTIME_DIR="/run/srbminer"
+        else
+            STATE_RUNTIME_DIR="/tmp"
+        fi
+        STATE_DATA_DIR="/var/lib/srbminer"
+        if ! dir_is_writable_or_creatable "$STATE_DATA_DIR"; then
+            STATE_DATA_DIR="/var/tmp/srbminer_state"
+        fi
     else
         STATE_UNPRIVILEGED="1"
         STATE_RUNTIME_DIR="/tmp/miner_rt_${STATE_UID}"
@@ -502,7 +584,18 @@ sys_init_runtime_paths() {
         else
             STATE_SUDO_INFO="non-root"
         fi
+        if [ -n "${XDG_STATE_HOME:-}" ] && dir_is_writable_or_creatable "$XDG_STATE_HOME"; then
+            STATE_DATA_DIR="${XDG_STATE_HOME%/}/srbminer"
+        elif [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] && dir_is_writable_or_creatable "${HOME%/}/.local/state"; then
+            STATE_DATA_DIR="${HOME%/}/.local/state/srbminer"
+        elif dir_is_writable_or_creatable "/var/tmp/srbminer_state_u${STATE_UID}"; then
+            STATE_DATA_DIR="/var/tmp/srbminer_state_u${STATE_UID}"
+        else
+            STATE_DATA_DIR="$STATE_RUNTIME_DIR"
+        fi
     fi
+
+    if dir_is_volatile "$STATE_DATA_DIR"; then STATE_DATA_VOLATILE="1"; else STATE_DATA_VOLATILE="0"; fi
 
     if [ -z "$CFG_WORKER" ]; then
         _hn="$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'rig1')"
@@ -511,12 +604,12 @@ sys_init_runtime_paths() {
     STATE_WORKER_SAFE="$(sanitize_id "$CFG_WORKER")"
     CFG_WORKER="$STATE_WORKER_SAFE"
 
-    if [ "$STATE_CUSTOM_LOG" != "1" ]; then CFG_LOG_FILE="${STATE_RUNTIME_DIR}/srbminer_${STATE_WORKER_SAFE}.log"; fi
-    if [ "$STATE_CUSTOM_ERR" != "1" ]; then CFG_ERR_LOG="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.log"; fi
+    if [ "$STATE_CUSTOM_LOG" != "1" ]; then CFG_LOG_FILE="${STATE_DATA_DIR}/srbminer_${STATE_WORKER_SAFE}.log"; fi
+    if [ "$STATE_CUSTOM_ERR" != "1" ]; then CFG_ERR_LOG="${STATE_DATA_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.log"; fi
     CFG_PID_FILE="${STATE_RUNTIME_DIR}/srbminer_${STATE_WORKER_SAFE}.pid"
     STATE_WATCHDOG_PID_FILE="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.pid"
-    STATE_WATCHDOG_SCRIPT="${STATE_RUNTIME_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.sh"
-    STATE_MANIFEST_FILE="${STATE_RUNTIME_DIR}/miner_manifest_${STATE_WORKER_SAFE}.env"
+    STATE_WATCHDOG_SCRIPT="${STATE_DATA_DIR}/srbminer_wd_${STATE_WORKER_SAFE}.sh"
+    STATE_MANIFEST_FILE="${STATE_DATA_DIR}/miner_manifest_${STATE_WORKER_SAFE}.env"
 }
 
 sys_refresh_install_paths() {
@@ -540,6 +633,7 @@ sys_refresh_install_paths() {
     STATE_XMRIG_BIN="${STATE_XMRIG_DIR}/xmrig"
 
     STATE_RUNNER_SCRIPT="${STATE_INSTALL_DIR%/}/run_${STATE_WORKER_SAFE}.sh"
+    STATE_BOOT_SCRIPT="${STATE_INSTALL_DIR%/}/boot_${STATE_WORKER_SAFE}.sh"
 }
 
 # [3] Autonomous Telemetry Sensor & GPU Classifier
@@ -658,12 +752,15 @@ auto_sense_system() {
 
     STATE_ENV_TYPE="Bare-metal"
     STATE_ENV_IS_VIRT="0"
+    STATE_ENV_IS_CONTAINER="0"
     if [ -f /.dockerenv ] || [ -f /run/.containerenv ]; then
         STATE_ENV_TYPE="Container"
         STATE_ENV_IS_VIRT="1"
+        STATE_ENV_IS_CONTAINER="1"
     elif [ -r /proc/1/cgroup ] && grep -qiE 'docker|containerd|kubepods|lxc|podman' /proc/1/cgroup 2>/dev/null; then
         STATE_ENV_TYPE="Container"
         STATE_ENV_IS_VIRT="1"
+        STATE_ENV_IS_CONTAINER="1"
     fi
     if [ -r /proc/version ] && grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null; then
         STATE_ENV_TYPE="WSL/Hyper-V"
@@ -848,24 +945,7 @@ auto_sense_libc() {
     STATE_RUNTIME_LIBS="$_libs"
 }
 
-dir_mount_info() {
-    _cp="$1"
-    while [ ! -e "$_cp" ] && [ "$_cp" != "/" ]; do
-        _cp="$(dirname "$_cp")"
-    done
-    _mp="$(df -Pk "$_cp" 2>/dev/null | awk 'NR>=2 && $(NF-1) ~ /%$/ {print $NF; exit}' || true)"
-    if [ -z "$_mp" ]; then _mp="/"; fi
-    _mmeta="$(awk -v mp="$_mp" '$2 == mp {fst=$3; opt=$4} END {if (fst) print fst "|" opt}' /proc/mounts 2>/dev/null || true)"
-    printf '%s|%s' "$_mp" "${_mmeta:-unknown|}"
-}
 
-dir_mount_is_noexec() {
-    _opts="$(dir_mount_info "$1" | cut -d'|' -f3)"
-    case ",${_opts}," in
-        *,noexec,*) return 0 ;;
-        *) return 1 ;;
-    esac
-}
 
 dir_avail_mb() {
     _cp="$1"
@@ -900,7 +980,7 @@ dir_probe_exec_write() {
 
 auto_sense_disk() {
     STATE_DISK_REPORT=""
-    _paths="/ /tmp /var/tmp /dev/shm"
+    _paths="/ /opt /var/lib /tmp /var/tmp /dev/shm"
     if [ -n "${HOME:-}" ] && [ -d "$HOME" ] && [ "$HOME" != "/" ]; then
         _paths="$_paths $HOME"
     fi
@@ -1234,7 +1314,7 @@ auto_sense_net_and_tools() {
 
     _av=""
     _ms=""
-    for _t in curl wget tar gzip file sha256sum nc lspci nvidia-smi clinfo rocm-smi tmux screen python3 sysctl; do
+    for _t in curl wget tar gzip file sha256sum nc lspci nvidia-smi clinfo rocm-smi systemctl rc-update crontab python3 sysctl; do
         if command -v "$_t" >/dev/null 2>&1; then
             _av="${_av}${_av:+ }$_t"
         else
@@ -1248,19 +1328,27 @@ auto_sense_net_and_tools() {
 auto_choose_install_dir() {
     if [ "$CFG_INSTALL_DIR" != "auto" ]; then
         STATE_INSTALL_DIR="$CFG_INSTALL_DIR"
-        STATE_INSTALL_SOURCE="cli/env ($(dir_avail_mb "$CFG_INSTALL_DIR") MiB bebas)"
+        if dir_is_volatile "$STATE_INSTALL_DIR"; then
+            STATE_INSTALL_VOLATILE="1"
+            STATE_INSTALL_SOURCE="cli/env (tmpfs/volatile, $(dir_avail_mb "$CFG_INSTALL_DIR") MiB bebas)"
+        else
+            STATE_INSTALL_VOLATILE="0"
+            STATE_INSTALL_SOURCE="cli/env (persisten, $(dir_avail_mb "$CFG_INSTALL_DIR") MiB bebas)"
+        fi
         sys_refresh_install_paths
         return 0
     fi
 
     _cands=""
     if [ "$STATE_UNPRIVILEGED" = "0" ]; then
-        _cands="/var/tmp/srbminer /opt/srbminer /tmp/srbminer"
+        _cands="/opt/srbminer /var/lib/srbminer /var/tmp/srbminer /tmp/srbminer"
     else
-        if [ -n "${HOME:-}" ]; then _cands="${HOME}/.local/share/srbminer"; fi
+        if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _cands="${HOME%/}/.local/share/srbminer"; fi
         _cands="$_cands /var/tmp/srbminer_u${STATE_UID} /tmp/srbminer_u${STATE_UID}"
     fi
 
+    _first_vol=""
+    _first_vol_mb="0"
     for _cand in $_cands; do
         _mb="$(dir_avail_mb "$_cand")"
         if [ "$_mb" -lt 250 ]; then continue; fi
@@ -1268,17 +1356,32 @@ auto_choose_install_dir() {
         if [ "$CFG_ACTION" = "run" ]; then
             dir_probe_exec_write "$_cand" || continue
         else
-            _anc="$_cand"
-            while [ ! -e "$_anc" ] && [ "$_anc" != "/" ]; do _anc="$(dirname "$_anc")"; done
-            if [ ! -w "$_anc" ]; then continue; fi
+            dir_is_writable_or_creatable "$_cand" || continue
+        fi
+        if dir_is_volatile "$_cand"; then
+            if [ -z "$_first_vol" ]; then
+                _first_vol="$_cand"
+                _first_vol_mb="$_mb"
+            fi
+            continue
         fi
         STATE_INSTALL_DIR="$_cand"
-        STATE_INSTALL_SOURCE="auto (exec OK, ${_mb} MiB bebas)"
+        STATE_INSTALL_VOLATILE="0"
+        STATE_INSTALL_SOURCE="auto (persisten, exec OK, ${_mb} MiB bebas)"
         sys_refresh_install_paths
         return 0
     done
 
+    if [ -n "$_first_vol" ]; then
+        STATE_INSTALL_DIR="$_first_vol"
+        STATE_INSTALL_VOLATILE="1"
+        STATE_INSTALL_SOURCE="auto (tmpfs/volatile, exec OK, ${_first_vol_mb} MiB bebas)"
+        sys_refresh_install_paths
+        return 0
+    fi
+
     STATE_INSTALL_DIR="${STATE_RUNTIME_DIR}/srbminer"
+    if dir_is_volatile "$STATE_INSTALL_DIR"; then STATE_INSTALL_VOLATILE="1"; else STATE_INSTALL_VOLATILE="0"; fi
     STATE_INSTALL_SOURCE="fallback"
     sys_refresh_install_paths
 }
@@ -1386,6 +1489,133 @@ auto_decide_pool() {
             return 0
         fi
     done
+}
+
+# [3b] Autostart Backend Detection
+systemd_version_num() {
+    _sv="$(systemctl --version 2>/dev/null | awk 'NR==1{print $2}' || printf '0')"
+    if is_uint "${_sv:-}"; then printf '%s' "$_sv"; else printf '0'; fi
+}
+
+systemd_is_active_pid1() {
+    [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && systemctl list-units >/dev/null 2>&1
+}
+
+systemd_user_available() {
+    command -v systemctl >/dev/null 2>&1 && systemctl --user list-units >/dev/null 2>&1
+}
+
+systemd_user_linger_enabled() {
+    if command -v loginctl >/dev/null 2>&1; then
+        _lg="$(loginctl show-user "$STATE_USER" -p Linger 2>/dev/null | cut -d= -f2 || true)"
+        [ "$_lg" = "yes" ] && return 0
+    fi
+    [ -f "/var/lib/systemd/linger/${STATE_USER}" ] && return 0
+    return 1
+}
+
+openrc_available() {
+    [ -x /sbin/openrc-run ] && command -v rc-update >/dev/null 2>&1
+}
+
+rclocal_path_resolve() {
+    if [ -f /etc/rc.local ]; then
+        printf '/etc/rc.local'
+    elif [ -f /etc/rc.d/rc.local ]; then
+        printf '/etc/rc.d/rc.local'
+    else
+        printf ''
+    fi
+}
+
+auto_decide_autostart() {
+    STATE_AUTOSTART_METHOD="none"
+    STATE_AUTOSTART_NOTE=""
+
+    if [ "$CFG_FOREGROUND" = "1" ] || [ "$CFG_AUTOSTART" = "0" ] || [ "$CFG_AUTOSTART_METHOD" = "none" ]; then
+        CFG_AUTOSTART="0"
+        STATE_AUTOSTART_METHOD="none"
+        return 0
+    fi
+
+    if [ "$CFG_AUTOSTART_METHOD" != "auto" ]; then
+        case "$CFG_AUTOSTART_METHOD" in
+            systemd)
+                if [ "$STATE_UNPRIVILEGED" = "0" ] && systemd_is_active_pid1; then
+                    STATE_AUTOSTART_METHOD="systemd"
+                else
+                    STATE_AUTOSTART_METHOD="none"
+                    STATE_AUTOSTART_NOTE="systemd system unit butuh root & PID 1 systemd."
+                fi
+                ;;
+            systemd-user)
+                if systemd_user_available; then
+                    STATE_AUTOSTART_METHOD="systemd-user"
+                    if ! systemd_user_linger_enabled; then
+                        STATE_AUTOSTART_NOTE="linger belum aktif (jalankan: sudo loginctl enable-linger ${STATE_USER})."
+                    fi
+                else
+                    STATE_AUTOSTART_METHOD="none"
+                    STATE_AUTOSTART_NOTE="systemd --user tidak tersedia di sesi ini."
+                fi
+                ;;
+            openrc)
+                if [ "$STATE_UNPRIVILEGED" = "0" ] && openrc_available; then
+                    STATE_AUTOSTART_METHOD="openrc"
+                else
+                    STATE_AUTOSTART_METHOD="none"
+                    STATE_AUTOSTART_NOTE="OpenRC butuh root, /sbin/openrc-run, & rc-update."
+                fi
+                ;;
+            rc-local)
+                if [ "$STATE_UNPRIVILEGED" = "0" ]; then
+                    STATE_AUTOSTART_METHOD="rc-local"
+                else
+                    STATE_AUTOSTART_METHOD="none"
+                    STATE_AUTOSTART_NOTE="rc.local butuh hak akses root."
+                fi
+                ;;
+            cron)
+                if command -v crontab >/dev/null 2>&1; then
+                    STATE_AUTOSTART_METHOD="cron"
+                else
+                    STATE_AUTOSTART_METHOD="none"
+                    STATE_AUTOSTART_NOTE="Perintah crontab tidak ditemukan."
+                fi
+                ;;
+        esac
+        if [ "$STATE_AUTOSTART_METHOD" != "none" ]; then CFG_AUTOSTART="1"; else CFG_AUTOSTART="0"; fi
+        return 0
+    fi
+
+    if [ "$STATE_UNPRIVILEGED" = "0" ]; then
+        if systemd_is_active_pid1; then
+            STATE_AUTOSTART_METHOD="systemd"
+        elif openrc_available; then
+            STATE_AUTOSTART_METHOD="openrc"
+        elif [ -n "$(rclocal_path_resolve)" ]; then
+            STATE_AUTOSTART_METHOD="rc-local"
+        elif command -v crontab >/dev/null 2>&1; then
+            STATE_AUTOSTART_METHOD="cron"
+        else
+            STATE_AUTOSTART_METHOD="none"
+            STATE_AUTOSTART_NOTE="Tidak ditemukan systemd, OpenRC, rc.local, maupun crontab."
+        fi
+    else
+        if systemd_user_available && systemd_user_linger_enabled; then
+            STATE_AUTOSTART_METHOD="systemd-user"
+        elif command -v crontab >/dev/null 2>&1; then
+            STATE_AUTOSTART_METHOD="cron"
+        elif systemd_user_available; then
+            STATE_AUTOSTART_METHOD="systemd-user"
+            STATE_AUTOSTART_NOTE="linger belum aktif (jalankan: sudo loginctl enable-linger ${STATE_USER})."
+        else
+            STATE_AUTOSTART_METHOD="none"
+            STATE_AUTOSTART_NOTE="Non-root tanpa linger/crontab; jalankan sebagai root atau pasang cron."
+        fi
+    fi
+
+    if [ "$STATE_AUTOSTART_METHOD" != "none" ]; then CFG_AUTOSTART="1"; else CFG_AUTOSTART="0"; fi
 }
 
 auto_decide_execution_plan() {
@@ -1644,6 +1874,24 @@ auto_decide_execution_plan() {
     elif [ "$CFG_WATCHDOG" = "auto" ]; then
         CFG_WATCHDOG="1"
     fi
+
+    auto_decide_autostart
+    if [ "$CFG_AUTOSTART" = "1" ]; then
+        if [ "$STATE_INSTALL_VOLATILE" = "1" ]; then
+            add_warn_note "Install dir '${STATE_INSTALL_DIR}' di tmpfs/ramfs (hilang saat reboot); pakai --install-dir persisten."
+        fi
+        if [ "$STATE_DATA_VOLATILE" = "1" ]; then
+            add_warn_note "State dir '${STATE_DATA_DIR}' di tmpfs/ramfs (manifest/log hilang saat reboot)."
+        fi
+        if [ "$STATE_ENV_IS_CONTAINER" = "1" ]; then
+            add_warn_note "Lingkungan container terdeteksi; autostart reboot host biasanya butuh policy container (mis. --restart=unless-stopped)."
+        fi
+        if [ -n "$STATE_AUTOSTART_NOTE" ]; then
+            add_warn_note "Autostart: ${STATE_AUTOSTART_NOTE}"
+        fi
+    elif [ -n "$STATE_AUTOSTART_NOTE" ]; then
+        add_warn_note "Autostart tidak aktif: ${STATE_AUTOSTART_NOTE}"
+    fi
 }
 
 auto_print_plan() {
@@ -1771,10 +2019,18 @@ auto_print_plan() {
     printf '  IP / DNS     : %s | DNS: %s\n' "$STATE_LOCAL_IP" "$STATE_DNS_SERVERS" >&2
     printf '  Tools Ada    : %s\n' "$STATE_TOOLS_AVAIL" >&2
     printf '  Tools Kurang : %s\n' "$STATE_TOOLS_MISS" >&2
+    _as_lbl="off"
+    if [ "$CFG_AUTOSTART" = "1" ]; then
+        _as_lbl="ON (${STATE_AUTOSTART_METHOD})"
+    elif [ -n "$STATE_AUTOSTART_NOTE" ]; then
+        _as_lbl="off (${STATE_AUTOSTART_NOTE})"
+    fi
     printf '  Install Dir  : %s (%s)\n' "$STATE_INSTALL_DIR" "$STATE_INSTALL_SOURCE" >&2
+    printf '  State Dir    : %s (run=%s)\n' "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" >&2
     printf '  Miner        : %s\n' "$_miner_label" >&2
     printf '  Pool         : %s (%s)\n' "$STATE_SELECTED_POOL" "$STATE_POOL_STATUS" >&2
     printf '  Mode/Worker  : %s | worker=%s | watchdog=%s | auto-deps=%s\n' "$_mode_label" "$CFG_WORKER" "$CFG_WATCHDOG" "$CFG_AUTO_DEPS" >&2
+    printf '  Autostart    : %s\n' "$_as_lbl" >&2
     printf '  Wallet       : %s\n' "$_wdisplay" >&2
     printf '\033[1;34m%s\033[0m\n' "$_rule" >&2
 }
@@ -1909,9 +2165,9 @@ archive_verify_tgz() {
 }
 
 miner_provision_binary() {
-    mkdir -p "$STATE_RUNTIME_DIR" "$STATE_INSTALL_DIR" || die "Gagal membuat direktori: $STATE_INSTALL_DIR"
+    mkdir -p "$STATE_RUNTIME_DIR" "$STATE_DATA_DIR" "$STATE_INSTALL_DIR" || die "Gagal membuat direktori: $STATE_INSTALL_DIR"
     if [ "$STATE_UNPRIVILEGED" = "1" ]; then
-        chmod 700 "$STATE_RUNTIME_DIR" 2>/dev/null || true
+        chmod 700 "$STATE_RUNTIME_DIR" "$STATE_DATA_DIR" 2>/dev/null || true
     fi
     dir_probe_exec_write "$STATE_INSTALL_DIR" || die "Direktori '$STATE_INSTALL_DIR' tidak bisa ditulis atau di-mount noexec."
 
@@ -1979,20 +2235,29 @@ miner_provision_binary() {
 }
 
 cpu_optimize_hugepages() {
+    STATE_HUGEPAGES_PERSIST="0"
     if [ "$STATE_ACTIVE_ENGINE" != "cpu" ]; then return 0; fi
     if [ "$CFG_XMR_HUGEPAGES" = "0" ]; then return 0; fi
     if [ "$STATE_UNPRIVILEGED" != "0" ]; then return 0; fi
-    if ! command -v sysctl >/dev/null 2>&1; then return 0; fi
     if [ "$STATE_MEM_AVAIL_MB" -gt 0 ] && [ "$STATE_MEM_AVAIL_MB" -lt 2600 ]; then return 0; fi
 
-    _cur_hp="$(sysctl -n vm.nr_hugepages 2>/dev/null || printf '0')"
-    if is_uint "$_cur_hp" && [ "$_cur_hp" -lt 1168 ]; then
-        log_info "Mengaktifkan vm.nr_hugepages=1280 untuk performa RandomX..."
-        sysctl -w vm.nr_hugepages=1280 >/dev/null 2>&1 || log_warn "Gagal mengatur vm.nr_hugepages (diabaikan)."
+    if command -v sysctl >/dev/null 2>&1; then
+        _cur_hp="$(sysctl -n vm.nr_hugepages 2>/dev/null || printf '0')"
+        if is_uint "$_cur_hp" && [ "$_cur_hp" -lt 1168 ]; then
+            log_info "Mengaktifkan vm.nr_hugepages=1280 untuk performa RandomX..."
+            sysctl -w vm.nr_hugepages=1280 >/dev/null 2>&1 || log_warn "Gagal mengatur vm.nr_hugepages (diabaikan)."
+        fi
+    fi
+
+    if [ "$CFG_AUTOSTART" = "1" ] && [ -d /etc/sysctl.d ] && [ -w /etc/sysctl.d ]; then
+        if printf 'vm.nr_hugepages = 1280\n' > /etc/sysctl.d/99-srbminer-hugepages.conf 2>/dev/null; then
+            STATE_HUGEPAGES_PERSIST="1"
+        fi
     fi
 }
 
 miner_probe_devices() {
+    mkdir -p "$STATE_RUNTIME_DIR" 2>/dev/null || true
     _probe_out="${STATE_RUNTIME_DIR}/srb_probe_$$.log"
     register_cleanup "$_probe_out"
 
@@ -2038,6 +2303,7 @@ miner_probe_devices() {
             validate_wallet_and_mode
             auto_decide_pool
             miner_provision_binary
+            cpu_optimize_hugepages
             miner_probe_devices
             return 0
         fi
@@ -2048,10 +2314,11 @@ miner_probe_devices() {
     sed 's/^/  | /' "$_probe_out" >&2 | head -n 20
 }
 
-# [5] Process Hygiene, Runner Script & Watchdog
+# [5] Process Hygiene, Runner, Watchdog & Boot Autostart
 proc_is_pid_alive() {
     _chk_pid="$1"
     is_uint "$_chk_pid" || return 1
+    [ "$_chk_pid" -gt 0 ] || return 1
     if [ -r "/proc/${_chk_pid}/status" ]; then
         if grep -Eq '^State:[[:space:]]+Z' "/proc/${_chk_pid}/status" 2>/dev/null; then
             return 1
@@ -2070,11 +2337,42 @@ proc_pid_owner_uid() {
     fi
 }
 
+proc_pid_matches_worker() {
+    _mpid="$1"
+    _mrole="$2" # miner | watchdog
+    _mwk="$3"
+    proc_is_pid_alive "$_mpid" || return 1
+    if [ ! -r "/proc/${_mpid}/cmdline" ]; then
+        return 0
+    fi
+    _mcmd="$(tr '\000' ' ' < "/proc/${_mpid}/cmdline" 2>/dev/null || true) "
+    case "$_mrole" in
+        miner)
+            case "$_mcmd" in
+                *"SRBMiner-MULTI"*" --worker ${_mwk} "*|*"xmrig"*" -p ${_mwk} "*|*"run_${_mwk}.sh"*|*"boot_${_mwk}.sh --exec"*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        watchdog)
+            case "$_mcmd" in
+                *"srbminer_wd_${_mwk}.sh"*) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+    return 1
+}
+
 proc_read_alive_pid() {
     _pf="$1"
+    _role="${2:-}"
+    _wk="${3:-}"
     if [ -n "$_pf" ] && [ -f "$_pf" ]; then
         _pid="$(cat "$_pf" 2>/dev/null || true)"
         if proc_is_pid_alive "$_pid"; then
+            if [ -n "$_role" ] && [ -n "$_wk" ]; then
+                proc_pid_matches_worker "$_pid" "$_role" "$_wk" || return 1
+            fi
             printf '%s\n' "$_pid"
             return 0
         fi
@@ -2150,46 +2448,83 @@ proc_match_watchdog_pids() {
     done
 }
 
+proc_stop_services_for_worker() {
+    _swk="$1"
+    _unit="srbminer-${_swk}.service"
+    if [ "$STATE_UNPRIVILEGED" = "0" ] && systemd_is_active_pid1; then
+        if [ -f "/etc/systemd/system/${_unit}" ] || systemctl is-active "$_unit" >/dev/null 2>&1; then
+            if systemctl is-active "$_unit" >/dev/null 2>&1; then
+                log_info "Menghentikan service systemd ${_unit}..."
+                systemctl stop "$_unit" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+    if systemd_user_available; then
+        _ufile="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/systemd/user/${_unit}"
+        if [ -f "$_ufile" ] && systemctl --user is-active "$_unit" >/dev/null 2>&1; then
+            log_info "Menghentikan service systemd --user ${_unit}..."
+            systemctl --user stop "$_unit" >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ "$STATE_UNPRIVILEGED" = "0" ] && [ -x "/etc/init.d/srbminer-${_swk}" ] && command -v rc-service >/dev/null 2>&1; then
+        log_info "Menghentikan service OpenRC srbminer-${_swk}..."
+        rc-service "srbminer-${_swk}" stop >/dev/null 2>&1 || true
+    fi
+}
+
 proc_stop_worker() {
     _rc=0
+    proc_stop_services_for_worker "$STATE_WORKER_SAFE"
+
     _w_targets=""
-    for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
-        _wp="$(proc_read_alive_pid "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.pid" || true)"
+    _m_targets=""
+    _home_state=""
+    if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _home_state="${HOME%/}/.local/state/srbminer"; fi
+    _seen_d=""
+    for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+        [ -n "$_rdir" ] && [ -d "$_rdir" ] || continue
+        case " $_seen_d " in *" $_rdir "*) continue ;; esac
+        _seen_d="$_seen_d $_rdir"
+        _wp="$(proc_read_alive_pid "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.pid" watchdog "$STATE_WORKER_SAFE" || true)"
         if [ -n "$_wp" ]; then _w_targets="$_w_targets $_wp"; fi
-        _ws="$(proc_match_watchdog_pids "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.sh" | tr '\n' ' ' || true)"
-        if [ -n "$_ws" ]; then _w_targets="$_w_targets $_ws"; fi
+        _mp="$(proc_read_alive_pid "${_rdir}/srbminer_${STATE_WORKER_SAFE}.pid" miner "$STATE_WORKER_SAFE" || true)"
+        if [ -n "$_mp" ]; then _m_targets="$_m_targets $_mp"; fi
     done
+
+    _ws="$(proc_match_watchdog_pids "srbminer_wd_${STATE_WORKER_SAFE}.sh" | tr '\n' ' ' || true)"
+    if [ -n "$_ws" ]; then _w_targets="$_w_targets $_ws"; fi
     if [ -n "$_w_targets" ]; then
         log_info "Menghentikan watchdog untuk worker '${STATE_WORKER_SAFE}'..."
         proc_terminate_pids "$_w_targets" || _rc=1
     fi
-    for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
-        rm -f "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.pid" "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.sh" 2>/dev/null || true
-    done
 
-    _m_targets=""
-    for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
-        _mp="$(proc_read_alive_pid "${_rdir}/srbminer_${STATE_WORKER_SAFE}.pid" || true)"
-        if [ -n "$_mp" ]; then _m_targets="$_m_targets $_mp"; fi
-    done
     _ms="$(proc_match_miner_pids "$STATE_WORKER_SAFE" | tr '\n' ' ' || true)"
     if [ -n "$_ms" ]; then _m_targets="$_m_targets $_ms"; fi
     if [ -n "$_m_targets" ]; then
         log_info "Menghentikan miner untuk worker '${STATE_WORKER_SAFE}'..."
         proc_terminate_pids "$_m_targets" || _rc=1
     fi
-    for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
-        rm -f "${_rdir}/srbminer_${STATE_WORKER_SAFE}.pid" 2>/dev/null || true
+
+    _seen_d=""
+    for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+        [ -n "$_rdir" ] && [ -d "$_rdir" ] || continue
+        case " $_seen_d " in *" $_rdir "*) continue ;; esac
+        _seen_d="$_seen_d $_rdir"
+        rm -f "${_rdir}/srbminer_wd_${STATE_WORKER_SAFE}.pid" "${_rdir}/srbminer_${STATE_WORKER_SAFE}.pid" 2>/dev/null || true
     done
     return "$_rc"
 }
 
 miner_write_runner() {
     log_info "Membuat runner script (${STATE_ACTIVE_ENGINE}): $STATE_RUNNER_SCRIPT"
+    _q_pool="$(sh_quote "$STATE_SELECTED_POOL")"
+    _q_wallet="$(sh_quote "$STATE_FULL_WALLET")"
+    _q_worker="$(sh_quote "$STATE_WORKER_SAFE")"
     if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        _q_dir="$(sh_quote "$STATE_XMRIG_DIR")"
+        _q_bin="$(sh_quote "$STATE_XMRIG_BIN")"
         _tls_flag=""
         if [ "$STATE_XMR_TLS_RESOLVED" = "1" ]; then _tls_flag="  --tls \\"; fi
-        _thr_flag=""
         if [ "$CFG_XMR_THREADS" -gt 0 ]; then
             _thr_flag="  --threads=${CFG_XMR_THREADS} \\"
         else
@@ -2197,11 +2532,11 @@ miner_write_runner() {
         fi
         cat << RUNNER > "$STATE_RUNNER_SCRIPT"
 #!/bin/sh
-cd '${STATE_XMRIG_DIR}' || exit 1
-exec '${STATE_XMRIG_BIN}' \\
-  -o '${STATE_SELECTED_POOL}' \\
-  -u '${STATE_FULL_WALLET}' \\
-  -p '${STATE_WORKER_SAFE}' \\
+cd ${_q_dir} || exit 1
+exec ${_q_bin} \\
+  -o ${_q_pool} \\
+  -u ${_q_wallet} \\
+  -p ${_q_worker} \\
   -a rx/0 \\
   --donate-level=${CFG_XMR_DONATE} \\
 RUNNER
@@ -2209,21 +2544,542 @@ RUNNER
         printf '%s\n' "$_thr_flag" >> "$STATE_RUNNER_SCRIPT"
         printf '  --no-color\n' >> "$STATE_RUNNER_SCRIPT"
     else
+        _q_dir="$(sh_quote "$STATE_MINER_DIR")"
+        _q_bin="$(sh_quote "$STATE_MINER_BIN")"
         cat << RUNNER > "$STATE_RUNNER_SCRIPT"
 #!/bin/sh
-cd '${STATE_MINER_DIR}' || exit 1
-exec '${STATE_MINER_BIN}' \\
+cd ${_q_dir} || exit 1
+exec ${_q_bin} \\
   --algorithm pearlhash \\
-  --pool '${STATE_SELECTED_POOL}' \\
-  --wallet '${STATE_FULL_WALLET}' \\
-  --worker '${STATE_WORKER_SAFE}'
+  --pool ${_q_pool} \\
+  --wallet ${_q_wallet} \\
+  --worker ${_q_worker}
 RUNNER
     fi
     chmod +x "$STATE_RUNNER_SCRIPT"
 }
 
+watchdog_write_script() {
+    mkdir -p "$STATE_DATA_DIR" 2>/dev/null || true
+    _q_pid="$(sh_quote "$CFG_PID_FILE")"
+    _q_wd_pid="$(sh_quote "$STATE_WATCHDOG_PID_FILE")"
+    _q_runner="$(sh_quote "$STATE_RUNNER_SCRIPT")"
+    _q_log="$(sh_quote "$CFG_LOG_FILE")"
+    _q_err="$(sh_quote "$CFG_ERR_LOG")"
+    _q_rt="$(sh_quote "$STATE_RUNTIME_DIR")"
+    _q_data="$(sh_quote "$STATE_DATA_DIR")"
+    _q_wk="$(sh_quote "$STATE_WORKER_SAFE")"
+
+    cat << WDSCRIPT > "$STATE_WATCHDOG_SCRIPT"
+#!/bin/sh
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\${PATH:+:\$PATH}"
+export PATH
+_wd_pid_file=${_q_wd_pid}
+trap 'rm -f "$_wd_pid_file" 2>/dev/null || true; exit 0' INT TERM
+
+wd_miner_alive() {
+    _p="\$1"
+    [ -n "\$_p" ] || return 1
+    case "\$_p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "\$_p" -gt 0 ] || return 1
+    kill -0 "\$_p" 2>/dev/null || return 1
+    if [ -r "/proc/\$_p/status" ]; then
+        grep -Eq '^State:[[:space:]]+Z' "/proc/\$_p/status" 2>/dev/null && return 1
+    fi
+    if [ -r "/proc/\$_p/cmdline" ]; then
+        _c="\$(tr '\000' ' ' < "/proc/\$_p/cmdline" 2>/dev/null || true) "
+        case "\$_c" in
+            *"SRBMiner-MULTI"*" --worker "${_q_wk}" "*|*"xmrig"*" -p "${_q_wk}" "*|*"run_"${_q_wk}".sh"*|*"boot_"${_q_wk}".sh --exec"*) return 0 ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+mkdir -p ${_q_rt} ${_q_data} "\$(dirname ${_q_log})" "\$(dirname ${_q_err})" 2>/dev/null || true
+_crash_cnt=0
+_win_start="\$(date +%s 2>/dev/null || echo 0)"
+
+while :; do
+    sleep 5
+    _mpid=""
+    if [ -f ${_q_pid} ]; then
+        _mpid="\$(cat ${_q_pid} 2>/dev/null || true)"
+    fi
+    if ! wd_miner_alive "\$_mpid"; then
+        _now="\$(date +%s 2>/dev/null || echo 0)"
+        if [ "\$_now" -gt 0 ] 2>/dev/null && [ "\$_win_start" -gt 0 ] 2>/dev/null; then
+            if [ \$(( _now - _win_start )) -gt 60 ]; then
+                _win_start="\$_now"
+                _crash_cnt=0
+            fi
+        fi
+        _crash_cnt=\$(( _crash_cnt + 1 ))
+        if [ "\$_crash_cnt" -gt 5 ]; then
+            printf '[%s] [WATCHDOG] [ERR] Circuit breaker aktif (>5 restart/60s); berhenti.\\n' "\$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" >> ${_q_err}
+            rm -f ${_q_wd_pid} 2>/dev/null || true
+            exit 1
+        fi
+        printf '[%s] [WATCHDOG] Miner (PID %s) mati; restart #%s...\\n' "\$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" "\${_mpid:-none}" "\$_crash_cnt" >> ${_q_err}
+        nohup /bin/sh ${_q_runner} </dev/null >> ${_q_log} 2>&1 &
+        printf '%s\\n' "\$!" > ${_q_pid}
+    fi
+done
+WDSCRIPT
+    chmod +x "$STATE_WATCHDOG_SCRIPT"
+}
+
+boot_write_script() {
+    _q_rt="$(sh_quote "$STATE_RUNTIME_DIR")"
+    _q_data="$(sh_quote "$STATE_DATA_DIR")"
+    _q_pid="$(sh_quote "$CFG_PID_FILE")"
+    _q_wd_pid="$(sh_quote "$STATE_WATCHDOG_PID_FILE")"
+    _q_runner="$(sh_quote "$STATE_RUNNER_SCRIPT")"
+    _q_wd="$(sh_quote "$STATE_WATCHDOG_SCRIPT")"
+    _q_log="$(sh_quote "$CFG_LOG_FILE")"
+    _q_err="$(sh_quote "$CFG_ERR_LOG")"
+    _q_wk="$(sh_quote "$STATE_WORKER_SAFE")"
+    _sysctl_bin="$(command -v sysctl 2>/dev/null || printf 'sysctl')"
+    _q_sysctl="$(sh_quote "$_sysctl_bin")"
+    _do_hp="0"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ] && [ "$CFG_XMR_HUGEPAGES" != "0" ] && [ "$STATE_UNPRIVILEGED" = "0" ]; then
+        if [ "$STATE_MEM_AVAIL_MB" -eq 0 ] || [ "$STATE_MEM_AVAIL_MB" -ge 2600 ]; then _do_hp="1"; fi
+    fi
+
+    cat << BOOTSCRIPT > "$STATE_BOOT_SCRIPT"
+#!/bin/sh
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\${PATH:+:\$PATH}"
+export PATH
+_mode="\${1:-}"
+
+mkdir -p ${_q_rt} ${_q_data} "\$(dirname ${_q_log})" "\$(dirname ${_q_err})" 2>/dev/null || true
+if [ "\$(id -u 2>/dev/null || printf '0')" != "0" ]; then
+    chmod 700 ${_q_rt} ${_q_data} 2>/dev/null || true
+fi
+
+pid_matches() {
+    _p="\$1"; _role="\$2"
+    [ -n "\$_p" ] || return 1
+    case "\$_p" in ''|*[!0-9]*) return 1 ;; esac
+    [ "\$_p" -gt 0 ] || return 1
+    kill -0 "\$_p" 2>/dev/null || return 1
+    if [ -r "/proc/\$_p/status" ]; then
+        grep -Eq '^State:[[:space:]]+Z' "/proc/\$_p/status" 2>/dev/null && return 1
+    fi
+    if [ -r "/proc/\$_p/cmdline" ]; then
+        _c="\$(tr '\000' ' ' < "/proc/\$_p/cmdline" 2>/dev/null || true) "
+        if [ "\$_role" = "miner" ]; then
+            case "\$_c" in
+                *"SRBMiner-MULTI"*" --worker "${_q_wk}" "*|*"xmrig"*" -p "${_q_wk}" "*|*"run_"${_q_wk}".sh"*|*"boot_"${_q_wk}".sh --exec"*) return 0 ;;
+                *) return 1 ;;
+            esac
+        else
+            case "\$_c" in
+                *"srbminer_wd_"${_q_wk}".sh"*) return 0 ;;
+                *) return 1 ;;
+            esac
+        fi
+    fi
+    return 0
+}
+
+wait_gpu_nodes() {
+    [ "${STATE_ACTIVE_ENGINE}" = "gpu" ] || return 0
+    _g=0
+    while [ "\$_g" -lt 15 ]; do
+        for _dv in /dev/nvidia[0-9]* /dev/dri/renderD*; do
+            [ -c "\$_dv" ] && return 0
+        done
+        sleep 2
+        _g=\$((_g + 1))
+    done
+}
+
+apply_hp() {
+    [ "${_do_hp}" = "1" ] || return 0
+    command -v ${_q_sysctl} >/dev/null 2>&1 || return 0
+    _hp="\$(${_q_sysctl} -n vm.nr_hugepages 2>/dev/null || echo 0)"
+    case "\$_hp" in ''|*[!0-9]*) _hp=0 ;; esac
+    if [ "\$_hp" -lt 1168 ]; then
+        ${_q_sysctl} -w vm.nr_hugepages=1280 >/dev/null 2>&1 || true
+    fi
+}
+
+if [ "\$_mode" = "--exec" ]; then
+    apply_hp
+    wait_gpu_nodes
+    exec /bin/sh ${_q_runner} >> ${_q_log} 2>&1
+fi
+
+if [ "\$_mode" = "--wait-boot" ]; then
+    _i=0
+    while [ "\$_i" -lt 30 ]; do
+        if [ -r /proc/net/route ] && awk 'NR>1 && \$2=="00000000" {f=1} END{exit(f?0:1)}' /proc/net/route 2>/dev/null; then
+            break
+        fi
+        if [ -r /proc/net/ipv6_route ] && awk '\$1=="00000000000000000000000000000000" && \$2=="00" {f=1} END{exit(f?0:1)}' /proc/net/ipv6_route 2>/dev/null; then
+            break
+        fi
+        sleep 2
+        _i=\$((_i + 1))
+    done
+    wait_gpu_nodes
+fi
+
+apply_hp
+
+_cur_m=""
+[ -f ${_q_pid} ] && _cur_m="\$(cat ${_q_pid} 2>/dev/null || true)"
+if ! pid_matches "\$_cur_m" miner; then
+    nohup /bin/sh ${_q_runner} </dev/null >> ${_q_log} 2>&1 &
+    printf '%s\\n' "\$!" > ${_q_pid}
+fi
+
+if [ "${CFG_WATCHDOG}" = "1" ] && [ -x ${_q_wd} ]; then
+    _cur_w=""
+    [ -f ${_q_wd_pid} ] && _cur_w="\$(cat ${_q_wd_pid} 2>/dev/null || true)"
+    if ! pid_matches "\$_cur_w" watchdog; then
+        nohup /bin/sh ${_q_wd} </dev/null >/dev/null 2>&1 &
+        printf '%s\\n' "\$!" > ${_q_wd_pid}
+    fi
+fi
+BOOTSCRIPT
+    chmod +x "$STATE_BOOT_SCRIPT"
+}
+
+autostart_remove_rclocal_block() {
+    _rcf="$1"
+    _wk="$2"
+    [ -f "$_rcf" ] || return 0
+    grep -q "^# BEGIN setup-miner:${_wk}$" "$_rcf" 2>/dev/null || return 0
+    _tmpf="${_rcf}.tmp.$$"
+    awk -v b="# BEGIN setup-miner:${_wk}" -v e="# END setup-miner:${_wk}" '
+        $0 == b { skip=1; next }
+        $0 == e { skip=0; next }
+        !skip { print }
+    ' "$_rcf" > "$_tmpf" 2>/dev/null || { rm -f "$_tmpf" 2>/dev/null || true; return 1; }
+    chmod --reference="$_rcf" "$_tmpf" 2>/dev/null || chmod 755 "$_tmpf" 2>/dev/null || true
+    mv "$_tmpf" "$_rcf" 2>/dev/null || { rm -f "$_tmpf" 2>/dev/null || true; return 1; }
+}
+
+autostart_upsert_rclocal_block() {
+    _rcf="$1"
+    _wk="$2"
+    _q_boot="$(sh_quote "$3")"
+    _begin="# BEGIN setup-miner:${_wk}"
+    _end="# END setup-miner:${_wk}"
+    _line="/bin/sh ${_q_boot} --wait-boot >/dev/null 2>&1 &"
+
+    if [ ! -f "$_rcf" ]; then
+        mkdir -p "$(dirname "$_rcf")" 2>/dev/null || return 1
+        printf '#!/bin/sh\n%s\n%s\n%s\nexit 0\n' "$_begin" "$_line" "$_end" > "$_rcf" || return 1
+        chmod 755 "$_rcf" || return 1
+        return 0
+    fi
+
+    autostart_remove_rclocal_block "$_rcf" "$_wk" || return 1
+    _tmpf="${_rcf}.tmp.$$"
+    if grep -qE '^[[:space:]]*exit[[:space:]]+0[[:space:]]*$' "$_rcf" 2>/dev/null; then
+        awk -v b="$_begin" -v l="$_line" -v e="$_end" '
+            !done && /^[[:space:]]*exit[[:space:]]+0[[:space:]]*$/ {
+                print b; print l; print e; done=1
+            }
+            { print }
+        ' "$_rcf" > "$_tmpf" || { rm -f "$_tmpf" 2>/dev/null || true; return 1; }
+    else
+        cat "$_rcf" > "$_tmpf" || { rm -f "$_tmpf" 2>/dev/null || true; return 1; }
+        printf '%s\n%s\n%s\n' "$_begin" "$_line" "$_end" >> "$_tmpf" || { rm -f "$_tmpf" 2>/dev/null || true; return 1; }
+    fi
+    chmod 755 "$_tmpf" 2>/dev/null || true
+    mv "$_tmpf" "$_rcf" || { rm -f "$_tmpf" 2>/dev/null || true; return 1; }
+}
+
+autostart_remove_cron_entry() {
+    _wk="$1"
+    command -v crontab >/dev/null 2>&1 || return 0
+    _tag="# setup-miner:${_wk}"
+    _cur="$(crontab -l 2>/dev/null || true)"
+    [ -n "$_cur" ] || return 0
+    printf '%s\n' "$_cur" | grep -qF "$_tag" || return 0
+    _new="$(printf '%s\n' "$_cur" | grep -vF "$_tag" || true)"
+    if [ -n "$_new" ]; then
+        printf '%s\n' "$_new" | crontab - 2>/dev/null || return 1
+    else
+        crontab -r 2>/dev/null || true
+    fi
+}
+
+autostart_upsert_cron_entry() {
+    _wk="$1"
+    _q_boot="$(sh_quote "$2")"
+    command -v crontab >/dev/null 2>&1 || return 1
+    _tag="# setup-miner:${_wk}"
+    _cur="$(crontab -l 2>/dev/null || true)"
+    _kept="$(printf '%s\n' "$_cur" | grep -vF "$_tag" || true)"
+    if [ -n "$_kept" ]; then
+        printf '%s\n@reboot /bin/sh %s --wait-boot >/dev/null 2>&1 %s\n' "$_kept" "$_q_boot" "$_tag" | crontab - || return 1
+    else
+        printf '@reboot /bin/sh %s --wait-boot >/dev/null 2>&1 %s\n' "$_q_boot" "$_tag" | crontab - || return 1
+    fi
+}
+
+autostart_remove_worker() {
+    _wk="$1"
+    _unit="srbminer-${_wk}.service"
+
+    if [ "$STATE_UNPRIVILEGED" = "0" ] && [ -f "/etc/systemd/system/${_unit}" ]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable "$_unit" >/dev/null 2>&1 || true
+            rm -f "/etc/systemd/system/${_unit}" 2>/dev/null || true
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        else
+            rm -f "/etc/systemd/system/${_unit}" 2>/dev/null || true
+        fi
+    fi
+
+    _uunit="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/systemd/user/${_unit}"
+    if [ -f "$_uunit" ]; then
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl --user disable "$_unit" >/dev/null 2>&1 || true
+            rm -f "$_uunit" 2>/dev/null || true
+            systemctl --user daemon-reload >/dev/null 2>&1 || true
+        else
+            rm -f "$_uunit" 2>/dev/null || true
+        fi
+    fi
+
+    if [ "$STATE_UNPRIVILEGED" = "0" ] && [ -f "/etc/init.d/srbminer-${_wk}" ]; then
+        if command -v rc-update >/dev/null 2>&1; then
+            rc-update del "srbminer-${_wk}" default >/dev/null 2>&1 || true
+        fi
+        rm -f "/etc/init.d/srbminer-${_wk}" 2>/dev/null || true
+    fi
+
+    if [ "$STATE_UNPRIVILEGED" = "0" ]; then
+        for _rcf in /etc/rc.local /etc/rc.d/rc.local; do
+            if [ -f "$_rcf" ] && grep -q "^# BEGIN setup-miner:${_wk}$" "$_rcf" 2>/dev/null; then
+                autostart_remove_rclocal_block "$_rcf" "$_wk" || true
+            fi
+        done
+    fi
+
+    if command -v crontab >/dev/null 2>&1; then
+        if (crontab -l 2>/dev/null || true) | grep -qF "# setup-miner:${_wk}"; then
+            autostart_remove_cron_entry "$_wk" || true
+        fi
+    fi
+}
+
+autostart_detect_worker_status() {
+    _dwk="$1"
+    _unit="srbminer-${_dwk}.service"
+    if [ -f "/etc/systemd/system/${_unit}" ]; then
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-enabled "$_unit" >/dev/null 2>&1; then
+            printf 'ENABLED (systemd: %s)' "$_unit"
+        else
+            printf 'disabled (systemd: %s)' "$_unit"
+        fi
+        return 0
+    fi
+    _uunit="${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/systemd/user/${_unit}"
+    if [ -f "$_uunit" ]; then
+        if command -v systemctl >/dev/null 2>&1 && systemctl --user is-enabled "$_unit" >/dev/null 2>&1; then
+            _lg_s="linger=off"
+            systemd_user_linger_enabled && _lg_s="linger=on"
+            printf 'ENABLED (systemd-user: %s, %s)' "$_unit" "$_lg_s"
+        else
+            printf 'disabled (systemd-user: %s)' "$_unit"
+        fi
+        return 0
+    fi
+    if [ -f "/etc/init.d/srbminer-${_dwk}" ]; then
+        if [ -e "/etc/runlevels/default/srbminer-${_dwk}" ]; then
+            printf 'ENABLED (openrc: /etc/init.d/srbminer-%s)' "$_dwk"
+        else
+            printf 'disabled (openrc: /etc/init.d/srbminer-%s)' "$_dwk"
+        fi
+        return 0
+    fi
+    for _rcf in /etc/rc.local /etc/rc.d/rc.local; do
+        if [ -f "$_rcf" ] && grep -q "^# BEGIN setup-miner:${_dwk}$" "$_rcf" 2>/dev/null; then
+            printf 'ENABLED (rc-local: %s)' "$_rcf"
+            return 0
+        fi
+    done
+    if command -v crontab >/dev/null 2>&1 && (crontab -l 2>/dev/null || true) | grep -qF "# setup-miner:${_dwk}"; then
+        printf 'ENABLED (cron @reboot)'
+        return 0
+    fi
+    printf 'off'
+}
+
+systemd_write_unit() {
+    _unit_path="$1"
+    _is_user="$2"
+    _target="multi-user.target"
+    if [ "$_is_user" = "1" ]; then _target="default.target"; fi
+
+    _wdir="$STATE_MINER_DIR"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then _wdir="$STATE_XMRIG_DIR"; fi
+    _sver="$(systemd_version_num)"
+    _unit_limit=""
+    _svc_limit=""
+    if [ "$_sver" -gt 0 ] && [ "$_sver" -lt 230 ]; then
+        _svc_limit="StartLimitInterval=0"
+    else
+        _unit_limit="StartLimitIntervalSec=0"
+    fi
+    _esc_boot="$(printf '%s' "$STATE_BOOT_SCRIPT" | sed 's/%/%%/g; s/"/\\"/g')"
+    _esc_wdir="$(printf '%s' "$_wdir" | sed 's/%/%%/g')"
+
+    mkdir -p "$(dirname "$_unit_path")" || return 1
+    cat << UNIT > "$_unit_path"
+[Unit]
+Description=Setup-Miner Worker ${STATE_WORKER_SAFE} (${STATE_ACTIVE_ENGINE})
+After=network-online.target
+Wants=network-online.target
+UNIT
+    if [ -n "$_unit_limit" ]; then printf '%s\n' "$_unit_limit" >> "$_unit_path"; fi
+    cat << UNIT >> "$_unit_path"
+
+[Service]
+Type=simple
+WorkingDirectory=${_esc_wdir}
+ExecStart=/bin/sh "${_esc_boot}" --exec
+Restart=always
+RestartSec=10
+TimeoutStopSec=15
+KillMode=control-group
+UNIT
+    if [ -n "$_svc_limit" ]; then printf '%s\n' "$_svc_limit" >> "$_unit_path"; fi
+    cat << UNIT >> "$_unit_path"
+
+[Install]
+WantedBy=${_target}
+UNIT
+}
+
+autostart_install_for_worker() {
+    STATE_AUTOSTART_INSTALLED="0"
+    STATE_AUTOSTART_REF="-"
+    STATE_AUTOSTART_STATUS="off"
+    if [ "$CFG_AUTOSTART" != "1" ] || [ "$STATE_AUTOSTART_METHOD" = "none" ]; then
+        return 0
+    fi
+
+    # Bersihkan metode lama agar tidak terjadi duplikasi launch saat reboot
+    autostart_remove_worker "$STATE_WORKER_SAFE" || true
+
+    _unit="srbminer-${STATE_WORKER_SAFE}.service"
+    case "$STATE_AUTOSTART_METHOD" in
+        systemd)
+            _upath="/etc/systemd/system/${_unit}"
+            systemd_write_unit "$_upath" 0 || { log_warn "Gagal menulis $_upath"; return 1; }
+            systemctl daemon-reload || { log_warn "systemctl daemon-reload gagal"; return 1; }
+            systemctl enable "$_unit" >/dev/null 2>&1 || { log_warn "systemctl enable $_unit gagal"; return 1; }
+            STATE_AUTOSTART_INSTALLED="1"
+            STATE_AUTOSTART_REF="$_upath"
+            STATE_AUTOSTART_STATUS="ENABLED (systemd)"
+            log_ok "Autostart boot aktif via systemd: $_upath"
+            return 0
+            ;;
+        systemd-user)
+            _upath="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user/${_unit}"
+            systemd_write_unit "$_upath" 1 || { log_warn "Gagal menulis $_upath"; return 1; }
+            systemctl --user daemon-reload || { log_warn "systemctl --user daemon-reload gagal"; return 1; }
+            systemctl --user enable "$_unit" >/dev/null 2>&1 || { log_warn "systemctl --user enable $_unit gagal"; return 1; }
+            if ! systemd_user_linger_enabled && command -v loginctl >/dev/null 2>&1; then
+                loginctl enable-linger "$STATE_USER" >/dev/null 2>&1 || \
+                    (command -v sudo >/dev/null 2>&1 && sudo -n loginctl enable-linger "$STATE_USER" >/dev/null 2>&1) || true
+            fi
+            STATE_AUTOSTART_INSTALLED="1"
+            STATE_AUTOSTART_REF="$_upath"
+            if systemd_user_linger_enabled; then
+                STATE_AUTOSTART_STATUS="ENABLED (systemd-user, linger=on)"
+                log_ok "Autostart boot aktif via systemd-user: $_upath"
+            else
+                STATE_AUTOSTART_STATUS="ENABLED (systemd-user, linger=off!)"
+                log_warn "Unit user aktif tetapi linger belum on; jalankan: sudo loginctl enable-linger ${STATE_USER}"
+            fi
+            return 0
+            ;;
+        openrc)
+            _initf="/etc/init.d/srbminer-${STATE_WORKER_SAFE}"
+            _q_boot="$(sh_quote "$STATE_BOOT_SCRIPT")"
+            _q_pid="$(sh_quote "$CFG_PID_FILE")"
+            _q_wd_pid="$(sh_quote "$STATE_WATCHDOG_PID_FILE")"
+            _q_wk="$(sh_quote "$STATE_WORKER_SAFE")"
+            cat << OPENRC > "$_initf"
+#!/sbin/openrc-run
+name="srbminer-${STATE_WORKER_SAFE}"
+description="Setup-Miner Worker ${STATE_WORKER_SAFE} (${STATE_ACTIVE_ENGINE})"
+
+depend() {
+    need net
+    after firewall
+}
+
+start() {
+    ebegin "Starting \${name}"
+    /bin/sh ${_q_boot} --wait-boot >/dev/null 2>&1 &
+    eend 0
+}
+
+stop() {
+    ebegin "Stopping \${name}"
+    for _pair in "watchdog:${_q_wd_pid}" "miner:${_q_pid}"; do
+        _role="\${_pair%%:*}"; _pf="\${_pair#*:}"
+        if [ -f "\$_pf" ]; then
+            _p="\$(cat "\$_pf" 2>/dev/null || true)"
+            case "\$_p" in ''|*[!0-9]*) ;; *)
+                if [ -r "/proc/\$_p/cmdline" ]; then
+                    _c="\$(tr '\000' ' ' < "/proc/\$_p/cmdline" 2>/dev/null || true) "
+                    case "\$_role:\$_c" in
+                        watchdog:*"srbminer_wd_"${_q_wk}".sh"*|miner:*"SRBMiner-MULTI"*" --worker "${_q_wk}" "*|miner:*"xmrig"*" -p "${_q_wk}" "*|miner:*"run_"${_q_wk}".sh"*|miner:*"boot_"${_q_wk}".sh --exec"*)
+                            kill "\$_p" 2>/dev/null || true ;;
+                    esac
+                fi
+                ;;
+            esac
+            rm -f "\$_pf" 2>/dev/null || true
+        fi
+    done
+    eend 0
+}
+OPENRC
+            chmod +x "$_initf" || return 1
+            rc-update add "srbminer-${STATE_WORKER_SAFE}" default >/dev/null 2>&1 || { log_warn "rc-update add gagal"; return 1; }
+            STATE_AUTOSTART_INSTALLED="1"
+            STATE_AUTOSTART_REF="$_initf"
+            STATE_AUTOSTART_STATUS="ENABLED (openrc)"
+            log_ok "Autostart boot aktif via OpenRC: $_initf"
+            return 0
+            ;;
+        rc-local)
+            _rcf="$(rclocal_path_resolve)"
+            if [ -z "$_rcf" ]; then _rcf="/etc/rc.local"; fi
+            autostart_upsert_rclocal_block "$_rcf" "$STATE_WORKER_SAFE" "$STATE_BOOT_SCRIPT" || { log_warn "Gagal update $_rcf"; return 1; }
+            STATE_AUTOSTART_INSTALLED="1"
+            STATE_AUTOSTART_REF="$_rcf"
+            STATE_AUTOSTART_STATUS="ENABLED (rc-local)"
+            log_ok "Autostart boot aktif via rc.local: $_rcf"
+            return 0
+            ;;
+        cron)
+            autostart_upsert_cron_entry "$STATE_WORKER_SAFE" "$STATE_BOOT_SCRIPT" || { log_warn "Gagal menambahkan crontab @reboot"; return 1; }
+            STATE_AUTOSTART_INSTALLED="1"
+            STATE_AUTOSTART_REF="crontab (@reboot # setup-miner:${STATE_WORKER_SAFE})"
+            STATE_AUTOSTART_STATUS="ENABLED (cron @reboot)"
+            log_ok "Autostart boot aktif via crontab @reboot"
+            return 0
+            ;;
+    esac
+    return 1
+}
+
 miner_start() {
-    mkdir -p "$(dirname "$CFG_LOG_FILE")" "$(dirname "$CFG_ERR_LOG")" 2>/dev/null || true
+    mkdir -p "$STATE_RUNTIME_DIR" "$STATE_DATA_DIR" "$(dirname "$CFG_LOG_FILE")" "$(dirname "$CFG_ERR_LOG")" 2>/dev/null || true
+    STATE_SERVICE_MANAGED="0"
     _label="SRBMiner-MULTI"
     if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then _label="XMRig (XMR CPU)"; fi
 
@@ -2233,8 +3089,35 @@ miner_start() {
         exec /bin/sh "$STATE_RUNNER_SCRIPT"
     fi
 
+    if [ "$STATE_AUTOSTART_INSTALLED" = "1" ] && { [ "$STATE_AUTOSTART_METHOD" = "systemd" ] || [ "$STATE_AUTOSTART_METHOD" = "systemd-user" ]; }; then
+        _unit="srbminer-${STATE_WORKER_SAFE}.service"
+        log_info "Menjalankan ${_label} melalui ${STATE_AUTOSTART_METHOD} (${_unit})..."
+        if [ "$STATE_AUTOSTART_METHOD" = "systemd" ]; then
+            systemctl restart "$_unit" || die "Gagal memulai service systemd $_unit"
+        else
+            systemctl --user restart "$_unit" || die "Gagal memulai service systemd --user $_unit"
+        fi
+        _wi=0
+        STATE_MINER_PID="0"
+        while [ "$_wi" -lt 6 ]; do
+            if [ "$STATE_AUTOSTART_METHOD" = "systemd" ]; then
+                STATE_MINER_PID="$(systemctl show -p MainPID "$_unit" 2>/dev/null | cut -d= -f2 || printf '0')"
+            else
+                STATE_MINER_PID="$(systemctl --user show -p MainPID "$_unit" 2>/dev/null | cut -d= -f2 || printf '0')"
+            fi
+            if is_uint "${STATE_MINER_PID:-}" && [ "$STATE_MINER_PID" -gt 0 ]; then break; fi
+            sleep_brief
+            _wi=$((_wi + 1))
+        done
+        if is_uint "${STATE_MINER_PID:-}" && [ "$STATE_MINER_PID" -gt 0 ]; then
+            printf '%s\n' "$STATE_MINER_PID" > "$CFG_PID_FILE"
+        fi
+        STATE_SERVICE_MANAGED="1"
+        return 0
+    fi
+
     log_info "Menjalankan ${_label} di background (log: $CFG_LOG_FILE)..."
-    nohup /bin/sh "$STATE_RUNNER_SCRIPT" > "$CFG_LOG_FILE" 2>&1 &
+    nohup /bin/sh "$STATE_RUNNER_SCRIPT" </dev/null > "$CFG_LOG_FILE" 2>&1 &
     STATE_MINER_PID=$!
     printf '%s\n' "$STATE_MINER_PID" > "$CFG_PID_FILE"
 }
@@ -2248,9 +3131,25 @@ test_verify_runtime() {
     log_info "Menjalankan self-test startup (>=6 detik)..."
     _t=0
     while [ "$_t" -lt 6 ]; do
-        if ! proc_is_pid_alive "$STATE_MINER_PID"; then
+        if [ "$STATE_SERVICE_MANAGED" = "1" ]; then
+            _unit="srbminer-${STATE_WORKER_SAFE}.service"
+            if [ "$STATE_AUTOSTART_METHOD" = "systemd" ]; then
+                _mp_now="$(systemctl show -p MainPID "$_unit" 2>/dev/null | cut -d= -f2 || printf '0')"
+            else
+                _mp_now="$(systemctl --user show -p MainPID "$_unit" 2>/dev/null | cut -d= -f2 || printf '0')"
+            fi
+            if is_uint "${_mp_now:-}"; then
+                STATE_MINER_PID="$_mp_now"
+                if [ "$_mp_now" -gt 0 ]; then printf '%s\n' "$_mp_now" > "$CFG_PID_FILE"; fi
+            fi
+        fi
+        if ! proc_is_pid_alive "${STATE_MINER_PID:-}"; then
             log_err "Miner berhenti prematur pada detik ke-$_t. Isi log ($CFG_LOG_FILE):"
             tail -n 30 "$CFG_LOG_FILE" >&2 2>/dev/null || true
+            proc_stop_worker || true
+            if [ "$STATE_AUTOSTART_INSTALLED" = "1" ]; then
+                autostart_remove_worker "$STATE_WORKER_SAFE" || true
+            fi
             rm -f "$CFG_PID_FILE" 2>/dev/null || true
             exit 1
         fi
@@ -2263,6 +3162,9 @@ test_verify_runtime() {
             log_err "Error fatal terdeteksi di log XMRig ($CFG_LOG_FILE):"
             tail -n 30 "$CFG_LOG_FILE" >&2 2>/dev/null || true
             proc_stop_worker || true
+            if [ "$STATE_AUTOSTART_INSTALLED" = "1" ]; then
+                autostart_remove_worker "$STATE_WORKER_SAFE" || true
+            fi
             exit 1
         fi
     else
@@ -2270,6 +3172,9 @@ test_verify_runtime() {
             log_err "Error fatal terdeteksi di log ($CFG_LOG_FILE):"
             tail -n 30 "$CFG_LOG_FILE" >&2 2>/dev/null || true
             proc_stop_worker || true
+            if [ "$STATE_AUTOSTART_INSTALLED" = "1" ]; then
+                autostart_remove_worker "$STATE_WORKER_SAFE" || true
+            fi
             exit 1
         fi
     fi
@@ -2279,59 +3184,18 @@ test_verify_runtime() {
 }
 
 watchdog_start_daemon() {
+    if [ "$STATE_SERVICE_MANAGED" = "1" ]; then return 0; fi
     if [ "$CFG_WATCHDOG" != "1" ]; then return 0; fi
     log_info "Menjalankan watchdog supervisor (${STATE_WATCHDOG_PID_FILE})..."
-    cat << WDSCRIPT > "$STATE_WATCHDOG_SCRIPT"
-#!/bin/sh
-trap 'rm -f "${STATE_WATCHDOG_PID_FILE}" 2>/dev/null || true; exit 0' INT TERM
-
-wd_pid_alive() {
-    [ -n "\$1" ] && kill -0 "\$1" 2>/dev/null || return 1
-    if [ -r "/proc/\$1/status" ]; then
-        if grep -Eq '^State:[[:space:]]+Z' "/proc/\$1/status" 2>/dev/null; then
-            return 1
-        fi
-    fi
-    return 0
-}
-
-_crash_cnt=0
-_win_start="\$(date +%s 2>/dev/null || echo 0)"
-
-while :; do
-    sleep 5
-    _mpid=""
-    if [ -f "${CFG_PID_FILE}" ]; then
-        _mpid="\$(cat "${CFG_PID_FILE}" 2>/dev/null || true)"
-    fi
-    if ! wd_pid_alive "\$_mpid"; then
-        _now="\$(date +%s 2>/dev/null || echo 0)"
-        if [ "\$_now" -gt 0 ] 2>/dev/null && [ "\$_win_start" -gt 0 ] 2>/dev/null; then
-            if [ \$(( _now - _win_start )) -gt 60 ]; then
-                _win_start="\$_now"
-                _crash_cnt=0
-            fi
-        fi
-        _crash_cnt=\$(( _crash_cnt + 1 ))
-        if [ "\$_crash_cnt" -gt 5 ]; then
-            printf '[%s] [WATCHDOG] [ERR] Circuit breaker aktif (>5 restart/60s); berhenti.\\n' "\$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" >> "${CFG_ERR_LOG}"
-            rm -f "${STATE_WATCHDOG_PID_FILE}" 2>/dev/null || true
-            exit 1
-        fi
-        printf '[%s] [WATCHDOG] Miner (PID %s) mati; restart #%s...\\n' "\$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo now)" "\${_mpid:-none}" "\$_crash_cnt" >> "${CFG_ERR_LOG}"
-        nohup /bin/sh "${STATE_RUNNER_SCRIPT}" >> "${CFG_LOG_FILE}" 2>&1 &
-        printf '%s\\n' "\$!" > "${CFG_PID_FILE}"
-    fi
-done
-WDSCRIPT
-    chmod +x "$STATE_WATCHDOG_SCRIPT"
-    nohup /bin/sh "$STATE_WATCHDOG_SCRIPT" >/dev/null 2>&1 &
+    watchdog_write_script
+    nohup /bin/sh "$STATE_WATCHDOG_SCRIPT" </dev/null >/dev/null 2>&1 &
     STATE_WATCHDOG_PID=$!
     printf '%s\n' "$STATE_WATCHDOG_PID" > "$STATE_WATCHDOG_PID_FILE"
 }
 
 # [6] Manifest, Status & Stop Lifecycle
 manifest_write() {
+    mkdir -p "$STATE_DATA_DIR" 2>/dev/null || true
     _m_bin="$STATE_MINER_BIN"
     if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then _m_bin="$STATE_XMRIG_BIN"; fi
     cat << MANIFEST > "$STATE_MANIFEST_FILE"
@@ -2348,18 +3212,28 @@ MANIFEST_MODE="${CFG_MODE}"
 MANIFEST_POOL="${STATE_SELECTED_POOL}"
 MANIFEST_WALLET="${STATE_FULL_WALLET}"
 MANIFEST_INSTALL_DIR="${STATE_INSTALL_DIR}"
+MANIFEST_DATA_DIR="${STATE_DATA_DIR}"
+MANIFEST_RUNTIME_DIR="${STATE_RUNTIME_DIR}"
 MANIFEST_MINER_BIN="${_m_bin}"
 MANIFEST_RUNNER="${STATE_RUNNER_SCRIPT}"
+MANIFEST_BOOT_SCRIPT="${STATE_BOOT_SCRIPT}"
+MANIFEST_WD_SCRIPT="${STATE_WATCHDOG_SCRIPT}"
 MANIFEST_LOG="${CFG_LOG_FILE}"
 MANIFEST_ERR_LOG="${CFG_ERR_LOG}"
 MANIFEST_PID_FILE="${CFG_PID_FILE}"
 MANIFEST_WD_PID_FILE="${STATE_WATCHDOG_PID_FILE}"
+MANIFEST_AUTOSTART="${CFG_AUTOSTART}"
+MANIFEST_AUTOSTART_METHOD="${STATE_AUTOSTART_METHOD}"
+MANIFEST_AUTOSTART_REF="${STATE_AUTOSTART_REF}"
+MANIFEST_HUGEPAGES_PERSIST="${STATE_HUGEPAGES_PERSIST}"
 MANIFEST
 }
 
 print_ready_banner() {
     _wd_label="off"
-    if [ "$CFG_WATCHDOG" = "1" ] && [ -n "$STATE_WATCHDOG_PID" ]; then
+    if [ "$STATE_SERVICE_MANAGED" = "1" ]; then
+        _wd_label="${STATE_AUTOSTART_METHOD} (Restart=always)"
+    elif [ "$CFG_WATCHDOG" = "1" ] && [ -n "$STATE_WATCHDOG_PID" ]; then
         _wd_label="ACTIVE (PID $STATE_WATCHDOG_PID)"
     fi
     _rule="──────────────────────────────────────────────────────────────────────────"
@@ -2379,6 +3253,13 @@ print_ready_banner() {
     printf '  Topology     : [%s] %s\n' "$STATE_TOPOLOGY_ID" "$STATE_TOPOLOGY_DESC"
     printf '  Miner PID    : \033[1;32mRUNNING\033[0m (PID %s) | Worker: %s\n' "$STATE_MINER_PID" "$STATE_WORKER_SAFE"
     printf '  Watchdog     : %s\n' "$_wd_label"
+    printf '  Autostart    : %s\n' "$STATE_AUTOSTART_STATUS"
+    if [ "$STATE_AUTOSTART_REF" != "-" ]; then
+        printf '  Boot Ref     : %s\n' "$STATE_AUTOSTART_REF"
+    fi
+    if [ "$STATE_HUGEPAGES_PERSIST" = "1" ]; then
+        printf '  Hugepages    : persisten (/etc/sysctl.d/99-srbminer-hugepages.conf)\n'
+    fi
     printf '  Pool         : %s (%s)\n' "$STATE_SELECTED_POOL" "$STATE_POOL_STATUS"
     printf '  Mode/Wallet  : %s | %s\n' "$_mode_show" "$STATE_FULL_WALLET"
     printf '  Binary       : %s\n' "$_bin_show"
@@ -2389,66 +3270,140 @@ print_ready_banner() {
     printf '\033[1;36m%s\033[0m\n' "$_rule"
 }
 
-cmd_status() {
-    _any=0
-    _seen=""
-    for _rdir in /tmp "$STATE_RUNTIME_DIR" /tmp/miner_rt_*; do
-        if [ ! -d "$_rdir" ]; then continue; fi
+discover_managed_workers() {
+    _wks=""
+    _home_state=""
+    if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _home_state="${HOME%/}/.local/state/srbminer"; fi
+    _seen_d=""
+    for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+        [ -n "$_rdir" ] && [ -d "$_rdir" ] || continue
+        case " $_seen_d " in *" $_rdir "*) continue ;; esac
+        _seen_d="$_seen_d $_rdir"
+        for _mf in "${_rdir}"/miner_manifest_*.env; do
+            [ -f "$_mf" ] || continue
+            _wk="${_mf##*miner_manifest_}"; _wk="${_wk%.env}"
+            case " $_wks " in *" $_wk "*) ;; *) _wks="${_wks}${_wks:+ }$_wk" ;; esac
+        done
         for _pf in "${_rdir}"/srbminer_*.pid; do
-            if [ ! -f "$_pf" ]; then continue; fi
+            [ -f "$_pf" ] || continue
             case "$_pf" in */srbminer_wd_*.pid) continue ;; esac
-            case " $_seen " in *" $_pf "*) continue ;; esac
-            _seen="$_seen $_pf"
-            _wk="${_pf##*srbminer_}"
-            _wk="${_wk%.pid}"
-            _eng="unknown"
-            if [ -f "${_rdir}/miner_manifest_${_wk}.env" ]; then
-                _eng="$(grep -m1 '^MANIFEST_ENGINE=' "${_rdir}/miner_manifest_${_wk}.env" 2>/dev/null | cut -d= -f2 | tr -d '"' || printf 'unknown')"
-            fi
-            if _mp="$(proc_read_alive_pid "$_pf")"; then
-                log_ok "MINER RUNNING worker=${_wk} engine=${_eng} (PID $_mp, UID $(proc_pid_owner_uid "$_mp" || printf '?'))"
-                _any=1
-            fi
+            _wk="${_pf##*srbminer_}"; _wk="${_wk%.pid}"
+            case " $_wks " in *" $_wk "*) ;; *) _wks="${_wks}${_wks:+ }$_wk" ;; esac
         done
         for _wpf in "${_rdir}"/srbminer_wd_*.pid; do
-            if [ ! -f "$_wpf" ]; then continue; fi
-            case " $_seen " in *" $_wpf "*) continue ;; esac
-            _seen="$_seen $_wpf"
-            _wk="${_wpf##*srbminer_wd_}"
-            _wk="${_wk%.pid}"
-            if _wp="$(proc_read_alive_pid "$_wpf")"; then
-                log_ok "WATCHDOG ACTIVE worker=${_wk} (PID $_wp)"
-                _any=1
-            fi
+            [ -f "$_wpf" ] || continue
+            _wk="${_wpf##*srbminer_wd_}"; _wk="${_wk%.pid}"
+            case " $_wks " in *" $_wk "*) ;; *) _wks="${_wks}${_wks:+ }$_wk" ;; esac
         done
     done
-    if [ "$_any" -eq 1 ]; then return 0; fi
-    log_warn "STOPPED (tidak ada instance miner/watchdog aktif)"
-    return 1
+    for _uf in /etc/systemd/system/srbminer-*.service "${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}"/systemd/user/srbminer-*.service; do
+        [ -f "$_uf" ] || continue
+        _wk="${_uf##*/srbminer-}"; _wk="${_wk%.service}"
+        case " $_wks " in *" $_wk "*) ;; *) _wks="${_wks}${_wks:+ }$_wk" ;; esac
+    done
+    for _if in /etc/init.d/srbminer-*; do
+        [ -f "$_if" ] || continue
+        _wk="${_if##*/srbminer-}"
+        case " $_wks " in *" $_wk "*) ;; *) _wks="${_wks}${_wks:+ }$_wk" ;; esac
+    done
+    printf '%s' "$_wks"
+}
+
+find_worker_manifest_engine() {
+    _fwk="$1"
+    _home_state=""
+    if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _home_state="${HOME%/}/.local/state/srbminer"; fi
+    for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+        [ -n "$_rdir" ] && [ -f "${_rdir}/miner_manifest_${_fwk}.env" ] || continue
+        grep -m1 '^MANIFEST_ENGINE=' "${_rdir}/miner_manifest_${_fwk}.env" 2>/dev/null | cut -d= -f2 | tr -d '"' || printf 'unknown'
+        return 0
+    done
+    printf 'unknown'
+}
+
+rm_worker_manifests() {
+    _mwk="$1"
+    _home_state=""
+    if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _home_state="${HOME%/}/.local/state/srbminer"; fi
+    for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+        [ -n "$_rdir" ] && [ -d "$_rdir" ] || continue
+        rm -f "${_rdir}/miner_manifest_${_mwk}.env" 2>/dev/null || true
+    done
+}
+
+cmd_status() {
+    _any_run=0
+    _workers="$(discover_managed_workers)"
+    if [ -z "$_workers" ]; then
+        log_warn "STOPPED (tidak ada worker miner/watchdog/autostart terdaftar)"
+        return 1
+    fi
+    _home_state=""
+    if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _home_state="${HOME%/}/.local/state/srbminer"; fi
+    for _wk in $_workers; do
+        _eng="$(find_worker_manifest_engine "$_wk")"
+        _as_stat="$(autostart_detect_worker_status "$_wk")"
+        _m_alive=""
+        _w_alive=""
+        for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+            [ -n "$_rdir" ] && [ -d "$_rdir" ] || continue
+            if [ -z "$_m_alive" ]; then
+                _m_alive="$(proc_read_alive_pid "${_rdir}/srbminer_${_wk}.pid" miner "$_wk" || true)"
+            fi
+            if [ -z "$_w_alive" ]; then
+                _w_alive="$(proc_read_alive_pid "${_rdir}/srbminer_wd_${_wk}.pid" watchdog "$_wk" || true)"
+            fi
+        done
+        if [ -z "$_m_alive" ]; then
+            _m_alive="$(proc_match_miner_pids "$_wk" | head -n 1 || true)"
+        fi
+        if [ -n "$_m_alive" ]; then
+            log_ok "MINER RUNNING worker=${_wk} engine=${_eng} (PID $_m_alive, UID $(proc_pid_owner_uid "$_m_alive" || printf '?')) | autostart=${_as_stat}"
+            _any_run=1
+        else
+            log_warn "MINER STOPPED worker=${_wk} engine=${_eng} | autostart=${_as_stat}"
+        fi
+        if [ -n "$_w_alive" ]; then
+            log_ok "WATCHDOG ACTIVE worker=${_wk} (PID $_w_alive)"
+            _any_run=1
+        fi
+    done
+    [ "$_any_run" -eq 1 ] && return 0 || return 1
+}
+
+cmd_disable_autostart() {
+    if [ "$CFG_STOP_ALL" = "1" ]; then
+        _workers="$(discover_managed_workers)"
+        if [ -z "$_workers" ]; then
+            log_warn "Tidak ada worker yang ditemukan."
+            return 0
+        fi
+        for _w in $_workers; do
+            autostart_remove_worker "$_w" || true
+            log_ok "Autostart boot dihapus untuk worker '${_w}'."
+        done
+        return 0
+    fi
+
+    if [ "$STATE_EXPLICIT_WORKER" = "0" ]; then
+        _workers="$(discover_managed_workers)"
+        _cnt=0
+        for _w in $_workers; do _cnt=$((_cnt + 1)); done
+        if [ "$_cnt" -eq 1 ]; then
+            STATE_WORKER_SAFE="$_workers"
+            log_info "Auto-target worker: ${STATE_WORKER_SAFE}"
+        elif [ "$_cnt" -gt 1 ]; then
+            die "Ditemukan >1 worker (${_workers}). Tentukan --worker NAME atau --all."
+        fi
+    fi
+
+    autostart_remove_worker "$STATE_WORKER_SAFE" || true
+    log_ok "Autostart boot dihapus untuk worker '${STATE_WORKER_SAFE}'."
 }
 
 cmd_stop() {
     if [ "$CFG_STOP_ALL" = "1" ]; then
-        _workers=""
-        for _rdir in /tmp "$STATE_RUNTIME_DIR" /tmp/miner_rt_*; do
-            if [ ! -d "$_rdir" ]; then continue; fi
-            for _mf in "${_rdir}"/miner_manifest_*.env; do
-                if [ ! -f "$_mf" ]; then continue; fi
-                _wk="${_mf##*miner_manifest_}"; _wk="${_wk%.env}"
-                case " $_workers " in *" $_wk "*) ;; *) _workers="$_workers $_wk" ;; esac
-            done
-            for _pf in "${_rdir}"/srbminer_*.pid; do
-                if [ ! -f "$_pf" ]; then continue; fi
-                case "$_pf" in */srbminer_wd_*.pid) continue ;; esac
-                _wk="${_pf##*srbminer_}"; _wk="${_wk%.pid}"
-                case " $_workers " in *" $_wk "*) ;; *) _workers="$_workers $_wk" ;; esac
-            done
-            for _wpf in "${_rdir}"/srbminer_wd_*.pid; do
-                if [ ! -f "$_wpf" ]; then continue; fi
-                _wk="${_wpf##*srbminer_wd_}"; _wk="${_wk%.pid}"
-                case " $_workers " in *" $_wk "*) ;; *) _workers="$_workers $_wk" ;; esac
-            done
-        done
+        _workers="$(discover_managed_workers)"
         if [ -z "$_workers" ]; then
             log_warn "Tidak ada instance yang ditemukan."
             return 0
@@ -2457,44 +3412,61 @@ cmd_stop() {
         for _w in $_workers; do
             STATE_WORKER_SAFE="$_w"
             proc_stop_worker || _fail=1
-            for _rdir in /tmp "$STATE_RUNTIME_DIR"; do
-                rm -f "${_rdir}/miner_manifest_${_w}.env" 2>/dev/null || true
-            done
+            if [ "$CFG_DISABLE_AUTOSTART" = "1" ]; then
+                autostart_remove_worker "$_w" || true
+                rm_worker_manifests "$_w"
+            fi
         done
         [ "$_fail" -eq 0 ] || die "Sebagian proses gagal dihentikan (cek izin user)."
-        log_ok "Semua instance miner yang dikelola telah dihentikan."
+        if [ "$CFG_DISABLE_AUTOSTART" = "1" ]; then
+            log_ok "Semua worker dihentikan & autostart boot dihapus."
+        else
+            log_ok "Semua instance miner yang dikelola telah dihentikan."
+            log_info "Catatan: jika autostart boot aktif, worker akan mulai lagi saat reboot (gunakan --stop --all --disable-autostart untuk menghapus)."
+        fi
         return 0
     fi
 
     if [ "$STATE_EXPLICIT_WORKER" = "0" ]; then
         _found=""
         _cnt=0
-        for _rdir in /tmp "$STATE_RUNTIME_DIR" /tmp/miner_rt_*; do
-            if [ ! -d "$_rdir" ]; then continue; fi
-            for _pf in "${_rdir}"/srbminer_*.pid "${_rdir}"/srbminer_wd_*.pid; do
-                if [ ! -f "$_pf" ]; then continue; fi
-                proc_read_alive_pid "$_pf" >/dev/null 2>&1 || continue
-                case "$_pf" in
-                    */srbminer_wd_*.pid) _wk="${_pf##*srbminer_wd_}" ;;
-                    *)                   _wk="${_pf##*srbminer_}" ;;
-                esac
-                _wk="${_wk%.pid}"
-                case " $_found " in *" $_wk "*) ;; *) _found="$_found $_wk"; _cnt=$((_cnt + 1)) ;; esac
+        _home_state=""
+        if [ -n "${HOME:-}" ] && [ "$HOME" != "/" ]; then _home_state="${HOME%/}/.local/state/srbminer"; fi
+        for _wk in $(discover_managed_workers); do
+            _alive="0"
+            for _rdir in "$STATE_DATA_DIR" "$STATE_RUNTIME_DIR" /var/lib/srbminer /run/srbminer /tmp "$_home_state" /tmp/miner_rt_*; do
+                [ -n "$_rdir" ] && [ -d "$_rdir" ] || continue
+                if proc_read_alive_pid "${_rdir}/srbminer_${_wk}.pid" miner "$_wk" >/dev/null 2>&1 || \
+                   proc_read_alive_pid "${_rdir}/srbminer_wd_${_wk}.pid" watchdog "$_wk" >/dev/null 2>&1; then
+                    _alive="1"; break
+                fi
             done
+            if [ "$_alive" = "0" ] && [ -n "$(proc_match_miner_pids "$_wk")" ]; then _alive="1"; fi
+            if [ "$_alive" = "1" ]; then
+                _found="${_found}${_found:+ }$_wk"
+                _cnt=$((_cnt + 1))
+            fi
         done
         if [ "$_cnt" -eq 1 ]; then
-            STATE_WORKER_SAFE="${_found# }"
+            STATE_WORKER_SAFE="$_found"
             log_info "Auto-target worker aktif: ${STATE_WORKER_SAFE}"
         elif [ "$_cnt" -gt 1 ]; then
-            die "Ditemukan >1 worker aktif:${_found}. Tentukan --worker NAME atau --stop --all."
+            die "Ditemukan >1 worker aktif: ${_found}. Tentukan --worker NAME atau --stop --all."
         fi
     fi
 
     proc_stop_worker || die "Gagal menghentikan worker '${STATE_WORKER_SAFE}'."
-    for _rdir in /tmp "$STATE_RUNTIME_DIR"; do
-        rm -f "${_rdir}/miner_manifest_${STATE_WORKER_SAFE}.env" 2>/dev/null || true
-    done
-    log_ok "Worker '${STATE_WORKER_SAFE}' berhasil dihentikan."
+    if [ "$CFG_DISABLE_AUTOSTART" = "1" ]; then
+        autostart_remove_worker "$STATE_WORKER_SAFE" || true
+        rm_worker_manifests "$STATE_WORKER_SAFE"
+        log_ok "Worker '${STATE_WORKER_SAFE}' dihentikan & autostart boot dihapus."
+    else
+        log_ok "Worker '${STATE_WORKER_SAFE}' berhasil dihentikan."
+        _as_now="$(autostart_detect_worker_status "$STATE_WORKER_SAFE")"
+        case "$_as_now" in
+            ENABLED*) log_info "Autostart boot masih aktif (${_as_now}); gunakan --disable-autostart untuk menghapus." ;;
+        esac
+    fi
 }
 
 cmd_run() {
@@ -2512,6 +3484,13 @@ cmd_run() {
     miner_probe_devices
     proc_stop_worker || die "Gagal membersihkan proses lama worker '${STATE_WORKER_SAFE}'."
     miner_write_runner
+    if [ "$CFG_WATCHDOG" = "1" ]; then
+        watchdog_write_script
+    fi
+    if [ "$CFG_AUTOSTART" = "1" ]; then
+        boot_write_script
+        autostart_install_for_worker || log_warn "Autostart boot gagal dipasang; melanjutkan tanpa persistensi reboot."
+    fi
     miner_start
     test_verify_runtime
     watchdog_start_daemon
@@ -2526,18 +3505,19 @@ main() {
     sys_init_runtime_paths
 
     case "$CFG_ACTION" in
-        help)    print_help ;;
-        version) printf '%s v%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" ;;
-        status)  cmd_status ;;
-        stop)    cmd_stop ;;
-        plan)    auto_decide_execution_plan; auto_print_plan ;;
+        help)              print_help ;;
+        version)           printf '%s v%s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" ;;
+        status)            cmd_status ;;
+        stop)              cmd_stop ;;
+        disable_autostart) cmd_disable_autostart ;;
+        plan)              auto_decide_execution_plan; auto_print_plan ;;
         check)
             auto_decide_execution_plan
             auto_print_plan
             if [ "$STATE_COMPATIBLE" = "1" ]; then exit 0; else exit 2; fi
             ;;
-        run)     cmd_run ;;
-        *)       die "Action internal tidak valid: $CFG_ACTION" ;;
+        run)               cmd_run ;;
+        *)                 die "Action internal tidak valid: $CFG_ACTION" ;;
     esac
 }
 
