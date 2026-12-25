@@ -2575,7 +2575,7 @@ watchdog_write_script() {
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\${PATH:+:\$PATH}"
 export PATH
 _wd_pid_file=${_q_wd_pid}
-trap 'rm -f "$_wd_pid_file" 2>/dev/null || true; exit 0' INT TERM
+trap 'rm -f "\$_wd_pid_file" 2>/dev/null || true; exit 0' INT TERM
 
 wd_miner_alive() {
     _p="\$1"
