@@ -1,5 +1,5 @@
 #!/bin/sh
-# setup-miner.sh v1.2.0 - Autonomous Cross-Distro GPU Miner Engine (POSIX sh)
+# setup-miner.sh v2.0.0 - Autonomous Cross-Distro Hybrid GPU (Pearl) / CPU (XMR) Miner Engine (POSIX sh)
 
 if [ "${_SETUP_MINER_SUBSHELL:-0}" != "1" ]; then
     _is_sourced=0
@@ -30,21 +30,35 @@ set -eu
 
 # [0] Global Configuration & Runtime State
 SCRIPT_NAME="${0##*/}"
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="2.0.0"
 
 DEFAULT_WALLET="prl1plssdy0svhpyc0zg5sqeeg2q7aup95050c5dn5hvv8qpygewrrrwqfkak9x"
+DEFAULT_XMR_WALLET="48t3TCMUH2ZGxVERP5ThUT43U7JCMXLk4aFgt2sMLtqU7EU5S7YqH2P2Aiwps1KmYwXkRcgCowa6ARe3EaQ77dAR9PR7RGM"
 
 CFG_ACTION="run"
+CFG_ENGINE="${ENGINE:-auto}"                # auto | gpu | cpu
 CFG_WALLET="${WALLET:-$DEFAULT_WALLET}"
+CFG_XMR_WALLET="${XMR_WALLET:-$DEFAULT_XMR_WALLET}"
 CFG_NOCK_ADDR="${NOCK_ADDR:-}"
 CFG_WORKER="${WORKER:-}"
 CFG_MODE="${MINER_MODE:-prop}"
 CFG_POOL="${POOL:-pearl-eu2.luckypool.io:3361}"
 CFG_BACKUP_POOL="${BACKUP_POOL:-}"
+CFG_XMR_POOL="${XMR_POOL:-pool.supportxmr.com:443}"
+CFG_XMR_BACKUP_POOL="${XMR_BACKUP_POOL:-gulf.moneroocean.stream:10128}"
+CFG_XMR_TLS="${XMR_TLS:-auto}"              # auto | 1 | 0
+CFG_XMR_THREADS="${XMR_THREADS:-0}"         # 0 = auto
+CFG_XMR_MAX_HINT="${XMR_MAX_HINT:-100}"     # cpu-max-threads-hint %
+CFG_XMR_DONATE="${XMR_DONATE:-1}"
+CFG_XMR_HUGEPAGES="${XMR_HUGEPAGES:-auto}"  # auto | 1 | 0
 CFG_AUTO_ROUTE="${AUTO_ROUTE:-1}"
+CFG_AUTO_CPU_FALLBACK="${AUTO_CPU_FALLBACK:-1}"
 CFG_MINER_VER="${MINER_VER:-3.8.3}"
 CFG_MINER_URL="${MINER_URL:-}"
 CFG_MINER_SHA256="${MINER_SHA256:-}"
+CFG_XMRIG_VER="${XMRIG_VER:-6.22.2}"
+CFG_XMRIG_URL="${XMRIG_URL:-}"
+CFG_XMRIG_SHA256="${XMRIG_SHA256:-}"
 CFG_INSTALL_DIR="${INSTALL_DIR:-auto}"
 CFG_AUTO_DEPS="${AUTO_DEPS:-auto}"
 CFG_WATCHDOG="${WATCHDOG:-auto}"
@@ -57,6 +71,7 @@ CFG_LOG_FILE="${LOG_FILE:-}"
 CFG_ERR_LOG="${ERR_LOG:-}"
 
 STATE_WALLET_SOURCE="default"
+STATE_XMR_WALLET_SOURCE="default"
 STATE_EXPLICIT_WORKER="0"
 STATE_CUSTOM_LOG="0"
 STATE_CUSTOM_ERR="0"
@@ -130,7 +145,11 @@ STATE_OPENCL_DETAIL=""
 STATE_GPU_SUMMARY="tidak terdeteksi"
 STATE_TOPOLOGY_ID=""
 STATE_TOPOLOGY_DESC=""
+STATE_ACTIVE_ENGINE="gpu"
+STATE_GPU_COMPATIBLE="0"
+STATE_CPU_COMPATIBLE="0"
 STATE_COMPATIBLE="0"
+STATE_FALLBACK_REASON=""
 STATE_INCOMPAT_REASONS=""
 STATE_WARN_NOTES=""
 STATE_INSTALL_DIR=""
@@ -140,8 +159,14 @@ STATE_MINER_DIR=""
 STATE_MINER_BIN=""
 STATE_MINER_VER_DASH=""
 STATE_MINER_URL_RESOLVED=""
+STATE_XMRIG_ARCHIVE=""
+STATE_XMRIG_DIR=""
+STATE_XMRIG_BIN=""
+STATE_XMRIG_URL_RESOLVED=""
 STATE_SELECTED_POOL=""
 STATE_POOL_STATUS="belum diuji"
+STATE_XMR_TLS_RESOLVED="0"
+STATE_XMR_THREADS_RESOLVED="0"
 STATE_FULL_WALLET=""
 STATE_WORKER_SAFE=""
 STATE_RUNNER_SCRIPT=""
@@ -156,6 +181,7 @@ STATE_DEVICE_PROBE_COUNT="0"
 CLEANUP_FILES=""
 
 if [ -n "${WALLET:-}" ]; then STATE_WALLET_SOURCE="env"; fi
+if [ -n "${XMR_WALLET:-}" ]; then STATE_XMR_WALLET_SOURCE="env"; fi
 if [ -n "$CFG_WORKER" ]; then STATE_EXPLICIT_WORKER="1"; fi
 if [ -n "$CFG_LOG_FILE" ]; then STATE_CUSTOM_LOG="1"; fi
 if [ -n "$CFG_ERR_LOG" ]; then STATE_CUSTOM_ERR="1"; fi
@@ -263,121 +289,201 @@ net_download() {
 # [2] CLI Parser & Validation
 print_help() {
     cat << HELP
-$SCRIPT_NAME v$SCRIPT_VERSION - Autonomous Pearl (PRL) GPU Miner Engine
+$SCRIPT_NAME v$SCRIPT_VERSION - Autonomous Hybrid GPU (Pearl) / CPU (XMR) Miner Engine
 
 Usage:
   $SCRIPT_NAME [OPTIONS]
   $SCRIPT_NAME --plan | --check-only | --status | --stop [--all]
 
-Default wallet:
-  $DEFAULT_WALLET
+Default Wallets:
+  GPU (Pearl / PRL) : $DEFAULT_WALLET
+  CPU (Monero / XMR): $DEFAULT_XMR_WALLET
 
 Lifecycle:
-  (default)                Sensor -> validasi -> pasang/unduh -> probe GPU -> run -> selftest -> watchdog
-  --plan, --dry-run        Tampilkan spesifikasi lengkap & klasifikasi GPU tanpa mengubah sistem/mengunduh
-  --check-only             Cek kelayakan mesin; exit 0 jika kompatibel, exit 2 jika tidak
-  --status                 Cek instance miner & watchdog yang dikelola script ini
-  --stop [--all]           Hentikan watchdog & miner
-  -h, --help               Tampilkan bantuan
-  -v, --version            Tampilkan versi
+  (default)                  Sensor -> validasi -> pilih engine (GPU/CPU) -> pasang/unduh -> probe -> run -> selftest -> watchdog
+  --plan, --dry-run          Tampilkan spesifikasi lengkap, klasifikasi GPU, & rencana engine tanpa mengubah sistem
+  --check-only               Cek kelayakan mesin; exit 0 jika kompatibel (GPU atau fallback CPU), exit 2 jika tidak
+  --status                   Cek instance miner (SRBMiner-MULTI / XMRig) & watchdog yang dikelola script ini
+  --stop [--all]             Hentikan watchdog & miner
+  -h, --help                 Tampilkan bantuan
+  -v, --version              Tampilkan versi
 
-Options (juga bisa lewat ENV):
-  -w, --wallet ADDR        Override alamat wallet Pearl mainnet [ENV: WALLET]
-      --nock ADDR          Alamat native Nockchain opsional (bukan 0x) [ENV: NOCK_ADDR]
-  -W, --worker NAME        Nama worker (default: hostname) [ENV: WORKER]
-  -m, --mode MODE          Mode payout: prop | pps | solo (default: $CFG_MODE) [ENV: MINER_MODE]
-  -p, --pool HOST:PORT     Pool utama (default: $CFG_POOL) [ENV: POOL]
-      --backup-pool H:P    Pool cadangan [ENV: BACKUP_POOL]
-      --no-auto-route      Jangan otomatis fallback ke lproute.com
-      --install-dir DIR    Lokasi ekstrak miner (default: auto) [ENV: INSTALL_DIR]
-      --miner-ver VER      Versi SRBMiner-Multi (default: $CFG_MINER_VER) [ENV: MINER_VER]
-      --miner-url URL      Override URL arsip Linux tar.gz [ENV: MINER_URL]
-      --sha256 HASH        Verifikasi SHA-256 arsip sebelum ekstrak [ENV: MINER_SHA256]
-      --auto-deps          Otomatis pasang utilitas dasar (root + apt/dnf/pacman/zypper)
-      --no-auto-deps       Lewati instalasi utilitas OS
-      --watchdog           Aktifkan watchdog supervisor (default: auto di background)
-      --no-watchdog        Nonaktifkan watchdog supervisor
-      --foreground         Jalankan di foreground (mematikan watchdog)
-      --skip-selftest      Lewati cek log awal setelah launch
-      --allow-igpu         Izinkan percobaan pada iGPU AMD/Intel atau GPU Intel Arc [alias: --allow-intel]
-      --log-file PATH      Path file log miner [ENV: LOG_FILE]
-      --err-log PATH       Path file log watchdog/error [ENV: ERR_LOG]
-      --debug              Aktifkan trace debug (set -x) [ENV: DEBUG=1]
+Engine Selection:
+  --engine MODE              auto (default) | gpu | cpu [ENV: ENGINE]
+  --cpu-only                 Alias untuk --engine cpu (mining XMR)
+  --gpu-only                 Alias untuk --engine gpu (nonaktifkan fallback CPU)
+  --no-cpu-fallback          Jangan otomatis fallback ke CPU XMR jika GPU tidak kompatibel
+
+Options - GPU Pearl (juga bisa lewat ENV):
+  -w, --wallet ADDR          Override alamat wallet Pearl mainnet [ENV: WALLET]
+      --nock ADDR            Alamat native Nockchain opsional (bukan 0x) [ENV: NOCK_ADDR]
+  -m, --mode MODE            Mode payout: prop | pps | solo (default: $CFG_MODE) [ENV: MINER_MODE]
+  -p, --pool HOST:PORT       Pool utama Pearl (default: $CFG_POOL) [ENV: POOL]
+      --backup-pool H:P      Pool cadangan Pearl [ENV: BACKUP_POOL]
+      --no-auto-route        Jangan otomatis fallback ke lproute.com
+      --miner-ver VER        Versi SRBMiner-Multi (default: $CFG_MINER_VER) [ENV: MINER_VER]
+      --miner-url URL        Override URL arsip Linux tar.gz SRBMiner-Multi [ENV: MINER_URL]
+      --sha256 HASH          Verifikasi SHA-256 arsip SRBMiner-Multi [ENV: MINER_SHA256]
+      --allow-igpu           Izinkan percobaan GPU pada iGPU AMD/Intel atau GPU Intel Arc [alias: --allow-intel]
+
+Options - CPU Monero / XMR (juga bisa lewat ENV):
+      --xmr-wallet ADDR      Override alamat wallet Monero (4.../8...) [ENV: XMR_WALLET]
+      --xmr-pool HOST:PORT   Pool utama XMR (default: $CFG_XMR_POOL) [ENV: XMR_POOL]
+      --xmr-backup-pool H:P  Pool cadangan XMR (default: $CFG_XMR_BACKUP_POOL) [ENV: XMR_BACKUP_POOL]
+      --xmr-tls              Paksa TLS pada koneksi pool XMR [ENV: XMR_TLS=1]
+      --xmr-no-tls           Nonaktifkan TLS pada koneksi pool XMR [ENV: XMR_TLS=0]
+      --xmr-threads N        Jumlah thread CPU XMR (default: 0 = auto) [ENV: XMR_THREADS]
+      --xmr-max-hint PCT     Batas persentase thread CPU (1-100, default: $CFG_XMR_MAX_HINT) [ENV: XMR_MAX_HINT]
+      --xmr-donate PCT       Persentase donasi XMRig (default: $CFG_XMR_DONATE) [ENV: XMR_DONATE]
+      --xmr-hugepages        Aktifkan optimasi vm.nr_hugepages jika root/sudo
+      --no-xmr-hugepages     Lewati pengaturan hugepages
+      --xmrig-ver VER        Versi XMRig (default: $CFG_XMRIG_VER) [ENV: XMRIG_VER]
+      --xmrig-url URL        Override URL arsip Linux tar.gz XMRig [ENV: XMRIG_URL]
+      --xmrig-sha256 HASH    Verifikasi SHA-256 arsip XMRig [ENV: XMRIG_SHA256]
+
+Options - Umum:
+  -W, --worker NAME          Nama worker (default: hostname) [ENV: WORKER]
+      --install-dir DIR      Lokasi ekstrak miner (default: auto) [ENV: INSTALL_DIR]
+      --auto-deps            Otomatis pasang utilitas dasar (root + apt/dnf/pacman/zypper)
+      --no-auto-deps         Lewati instalasi utilitas OS
+      --watchdog             Aktifkan watchdog supervisor (default: auto di background)
+      --no-watchdog          Nonaktifkan watchdog supervisor
+      --foreground           Jalankan di foreground (mematikan watchdog)
+      --skip-selftest        Lewati cek log awal setelah launch
+      --log-file PATH        Path file log miner [ENV: LOG_FILE]
+      --err-log PATH         Path file log watchdog/error [ENV: ERR_LOG]
+      --debug                Aktifkan trace debug (set -x) [ENV: DEBUG=1]
 HELP
 }
 
 parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            --plan|--dry-run) CFG_ACTION="plan"; shift ;;
-            --check-only)     CFG_ACTION="check"; shift ;;
-            --status)         CFG_ACTION="status"; shift ;;
-            --stop)           CFG_ACTION="stop"; shift ;;
-            --all)            CFG_STOP_ALL="1"; shift ;;
-            -h|--help)        CFG_ACTION="help"; shift ;;
-            -v|--version)     CFG_ACTION="version"; shift ;;
+            --plan|--dry-run)   CFG_ACTION="plan"; shift ;;
+            --check-only)       CFG_ACTION="check"; shift ;;
+            --status)           CFG_ACTION="status"; shift ;;
+            --stop)             CFG_ACTION="stop"; shift ;;
+            --all)              CFG_STOP_ALL="1"; shift ;;
+            -h|--help)          CFG_ACTION="help"; shift ;;
+            -v|--version)       CFG_ACTION="version"; shift ;;
+            --engine)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan nilai (auto|gpu|cpu)."
+                CFG_ENGINE="$2"; shift 2 ;;
+            --engine=*)         CFG_ENGINE="${1#*=}"; shift ;;
+            --cpu-only)         CFG_ENGINE="cpu"; shift ;;
+            --gpu-only)         CFG_ENGINE="gpu"; CFG_AUTO_CPU_FALLBACK="0"; shift ;;
+            --no-cpu-fallback)  CFG_AUTO_CPU_FALLBACK="0"; shift ;;
             -w|--wallet)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan alamat wallet."
                 CFG_WALLET="$2"; STATE_WALLET_SOURCE="cli"; shift 2 ;;
-            --wallet=*)       CFG_WALLET="${1#*=}"; STATE_WALLET_SOURCE="cli"; shift ;;
+            --wallet=*)         CFG_WALLET="${1#*=}"; STATE_WALLET_SOURCE="cli"; shift ;;
+            --xmr-wallet)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan alamat wallet XMR."
+                CFG_XMR_WALLET="$2"; STATE_XMR_WALLET_SOURCE="cli"; shift 2 ;;
+            --xmr-wallet=*)     CFG_XMR_WALLET="${1#*=}"; STATE_XMR_WALLET_SOURCE="cli"; shift ;;
+            --xmr-pool)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan HOST:PORT."
+                CFG_XMR_POOL="$2"; shift 2 ;;
+            --xmr-pool=*)       CFG_XMR_POOL="${1#*=}"; shift ;;
+            --xmr-backup-pool)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan HOST:PORT."
+                CFG_XMR_BACKUP_POOL="$2"; shift 2 ;;
+            --xmr-backup-pool=*) CFG_XMR_BACKUP_POOL="${1#*=}"; shift ;;
+            --xmr-tls)          CFG_XMR_TLS="1"; shift ;;
+            --xmr-no-tls)       CFG_XMR_TLS="0"; shift ;;
+            --xmr-threads)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan angka thread."
+                CFG_XMR_THREADS="$2"; shift 2 ;;
+            --xmr-threads=*)    CFG_XMR_THREADS="${1#*=}"; shift ;;
+            --xmr-max-hint)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan persentase (1-100)."
+                CFG_XMR_MAX_HINT="$2"; shift 2 ;;
+            --xmr-max-hint=*)   CFG_XMR_MAX_HINT="${1#*=}"; shift ;;
+            --xmr-donate)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan persentase donasi."
+                CFG_XMR_DONATE="$2"; shift 2 ;;
+            --xmr-donate=*)     CFG_XMR_DONATE="${1#*=}"; shift ;;
+            --xmr-hugepages)    CFG_XMR_HUGEPAGES="1"; shift ;;
+            --no-xmr-hugepages) CFG_XMR_HUGEPAGES="0"; shift ;;
+            --xmrig-ver)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan versi XMRig (mis. 6.22.2)."
+                CFG_XMRIG_VER="$2"; shift 2 ;;
+            --xmrig-ver=*)      CFG_XMRIG_VER="${1#*=}"; shift ;;
+            --xmrig-url)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan URL."
+                CFG_XMRIG_URL="$2"; shift 2 ;;
+            --xmrig-url=*)      CFG_XMRIG_URL="${1#*=}"; shift ;;
+            --xmrig-sha256)
+                [ $# -ge 2 ] || die "Option $1 membutuhkan hash SHA-256."
+                CFG_XMRIG_SHA256="$2"; shift 2 ;;
+            --xmrig-sha256=*)   CFG_XMRIG_SHA256="${1#*=}"; shift ;;
             --nock)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan alamat Nockchain."
                 CFG_NOCK_ADDR="$2"; shift 2 ;;
-            --nock=*)         CFG_NOCK_ADDR="${1#*=}"; shift ;;
+            --nock=*)           CFG_NOCK_ADDR="${1#*=}"; shift ;;
             -W|--worker)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan nama worker."
                 CFG_WORKER="$2"; STATE_EXPLICIT_WORKER="1"; shift 2 ;;
-            --worker=*)       CFG_WORKER="${1#*=}"; STATE_EXPLICIT_WORKER="1"; shift ;;
+            --worker=*)         CFG_WORKER="${1#*=}"; STATE_EXPLICIT_WORKER="1"; shift ;;
             -m|--mode)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan mode (prop|pps|solo)."
                 CFG_MODE="$2"; shift 2 ;;
-            --mode=*)         CFG_MODE="${1#*=}"; shift ;;
+            --mode=*)           CFG_MODE="${1#*=}"; shift ;;
             -p|--pool)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan HOST:PORT."
                 CFG_POOL="$2"; shift 2 ;;
-            --pool=*)         CFG_POOL="${1#*=}"; shift ;;
+            --pool=*)           CFG_POOL="${1#*=}"; shift ;;
             --backup-pool)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan HOST:PORT."
                 CFG_BACKUP_POOL="$2"; shift 2 ;;
-            --backup-pool=*)  CFG_BACKUP_POOL="${1#*=}"; shift ;;
-            --no-auto-route)  CFG_AUTO_ROUTE="0"; shift ;;
+            --backup-pool=*)    CFG_BACKUP_POOL="${1#*=}"; shift ;;
+            --no-auto-route)    CFG_AUTO_ROUTE="0"; shift ;;
             --install-dir)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan PATH."
                 CFG_INSTALL_DIR="$2"; STATE_INSTALL_SOURCE="cli"; shift 2 ;;
-            --install-dir=*)  CFG_INSTALL_DIR="${1#*=}"; STATE_INSTALL_SOURCE="cli"; shift ;;
+            --install-dir=*)    CFG_INSTALL_DIR="${1#*=}"; STATE_INSTALL_SOURCE="cli"; shift ;;
             --miner-ver)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan versi (mis. 3.8.3)."
                 CFG_MINER_VER="$2"; shift 2 ;;
-            --miner-ver=*)    CFG_MINER_VER="${1#*=}"; shift ;;
+            --miner-ver=*)      CFG_MINER_VER="${1#*=}"; shift ;;
             --miner-url)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan URL."
                 CFG_MINER_URL="$2"; shift 2 ;;
-            --miner-url=*)    CFG_MINER_URL="${1#*=}"; shift ;;
+            --miner-url=*)      CFG_MINER_URL="${1#*=}"; shift ;;
             --sha256)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan hash SHA-256."
                 CFG_MINER_SHA256="$2"; shift 2 ;;
-            --sha256=*)       CFG_MINER_SHA256="${1#*=}"; shift ;;
-            --auto-deps)      CFG_AUTO_DEPS="1"; shift ;;
-            --no-auto-deps)   CFG_AUTO_DEPS="0"; shift ;;
-            --watchdog)       CFG_WATCHDOG="1"; shift ;;
-            --no-watchdog)    CFG_WATCHDOG="0"; shift ;;
-            --foreground)     CFG_FOREGROUND="1"; shift ;;
-            --skip-selftest)  CFG_SKIP_SELFTEST="1"; shift ;;
+            --sha256=*)         CFG_MINER_SHA256="${1#*=}"; shift ;;
+            --auto-deps)        CFG_AUTO_DEPS="1"; shift ;;
+            --no-auto-deps)     CFG_AUTO_DEPS="0"; shift ;;
+            --watchdog)         CFG_WATCHDOG="1"; shift ;;
+            --no-watchdog)      CFG_WATCHDOG="0"; shift ;;
+            --foreground)       CFG_FOREGROUND="1"; shift ;;
+            --skip-selftest)    CFG_SKIP_SELFTEST="1"; shift ;;
             --allow-igpu|--allow-intel) CFG_ALLOW_IGPU="1"; shift ;;
             --log-file)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan PATH."
                 CFG_LOG_FILE="$2"; STATE_CUSTOM_LOG="1"; shift 2 ;;
-            --log-file=*)     CFG_LOG_FILE="${1#*=}"; STATE_CUSTOM_LOG="1"; shift ;;
+            --log-file=*)       CFG_LOG_FILE="${1#*=}"; STATE_CUSTOM_LOG="1"; shift ;;
             --err-log)
                 [ $# -ge 2 ] || die "Option $1 membutuhkan PATH."
                 CFG_ERR_LOG="$2"; STATE_CUSTOM_ERR="1"; shift 2 ;;
-            --err-log=*)      CFG_ERR_LOG="${1#*=}"; STATE_CUSTOM_ERR="1"; shift ;;
-            --debug)          CFG_DEBUG="1"; shift ;;
-            --)               shift; break ;;
-            -*)               die "Option tidak dikenal: $1 (lihat --help)" ;;
-            *)                die "Argumen tak terduga: $1 (lihat --help)" ;;
+            --err-log=*)        CFG_ERR_LOG="${1#*=}"; STATE_CUSTOM_ERR="1"; shift ;;
+            --debug)            CFG_DEBUG="1"; shift ;;
+            --)                 shift; break ;;
+            -*)                 die "Option tidak dikenal: $1 (lihat --help)" ;;
+            *)                  die "Argumen tak terduga: $1 (lihat --help)" ;;
         esac
     done
+
+    case "$CFG_ENGINE" in
+        auto|gpu|cpu) ;;
+        *) die "Nilai --engine tidak valid: '$CFG_ENGINE' (pilih: auto, gpu, cpu)." ;;
+    esac
+    is_uint "$CFG_XMR_THREADS" || die "Nilai --xmr-threads harus berupa angka bulat >= 0."
+    is_uint "$CFG_XMR_MAX_HINT" && [ "$CFG_XMR_MAX_HINT" -ge 1 ] && [ "$CFG_XMR_MAX_HINT" -le 100 ] || \
+        die "Nilai --xmr-max-hint harus antara 1 dan 100."
+    is_uint "$CFG_XMR_DONATE" || die "Nilai --xmr-donate harus berupa angka bulat >= 0."
 }
 
 sys_init_runtime_paths() {
@@ -423,6 +529,16 @@ sys_refresh_install_paths() {
     STATE_MINER_ARCHIVE="${STATE_INSTALL_DIR%/}/SRBMiner-Multi-${STATE_MINER_VER_DASH}-Linux.tar.gz"
     STATE_MINER_DIR="${STATE_INSTALL_DIR%/}/SRBMiner-Multi-${STATE_MINER_VER_DASH}"
     STATE_MINER_BIN="${STATE_MINER_DIR}/SRBMiner-MULTI"
+
+    if [ -n "$CFG_XMRIG_URL" ]; then
+        STATE_XMRIG_URL_RESOLVED="$CFG_XMRIG_URL"
+    else
+        STATE_XMRIG_URL_RESOLVED="https://github.com/xmrig/xmrig/releases/download/v${CFG_XMRIG_VER}/xmrig-${CFG_XMRIG_VER}-linux-static-x64.tar.gz"
+    fi
+    STATE_XMRIG_ARCHIVE="${STATE_INSTALL_DIR%/}/xmrig-${CFG_XMRIG_VER}-linux-static-x64.tar.gz"
+    STATE_XMRIG_DIR="${STATE_INSTALL_DIR%/}/xmrig-${CFG_XMRIG_VER}"
+    STATE_XMRIG_BIN="${STATE_XMRIG_DIR}/xmrig"
+
     STATE_RUNNER_SCRIPT="${STATE_INSTALL_DIR%/}/run_${STATE_WORKER_SAFE}.sh"
 }
 
@@ -1118,7 +1234,7 @@ auto_sense_net_and_tools() {
 
     _av=""
     _ms=""
-    for _t in curl wget tar gzip file sha256sum nc lspci nvidia-smi clinfo rocm-smi tmux screen python3; do
+    for _t in curl wget tar gzip file sha256sum nc lspci nvidia-smi clinfo rocm-smi tmux screen python3 sysctl; do
         if command -v "$_t" >/dev/null 2>&1; then
             _av="${_av}${_av:+ }$_t"
         else
@@ -1203,6 +1319,41 @@ net_tcp_reachable() {
 }
 
 auto_decide_pool() {
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        STATE_SELECTED_POOL="$CFG_XMR_POOL"
+        case "$CFG_XMR_TLS" in
+            1) STATE_XMR_TLS_RESOLVED="1" ;;
+            0) STATE_XMR_TLS_RESOLVED="0" ;;
+            auto)
+                case "$CFG_XMR_POOL" in
+                    *:443|*:2443|*:3334|*:10128|*:9000) STATE_XMR_TLS_RESOLVED="1" ;;
+                    *) STATE_XMR_TLS_RESOLVED="0" ;;
+                esac
+                ;;
+        esac
+        _rc=0
+        net_tcp_reachable "$CFG_XMR_POOL" || _rc=$?
+        case "$_rc" in
+            0) STATE_POOL_STATUS="REACHABLE via ${STATE_TCP_PROBE_TOOL}"; return 0 ;;
+            2) STATE_POOL_STATUS="SKIPPED (no TCP probe tool)"; return 0 ;;
+        esac
+        STATE_POOL_STATUS="UNREACHABLE via ${STATE_TCP_PROBE_TOOL}"
+        if [ -n "$CFG_XMR_BACKUP_POOL" ] && [ "$CFG_AUTO_ROUTE" = "1" ]; then
+            if net_tcp_reachable "$CFG_XMR_BACKUP_POOL"; then
+                log_warn "Pool XMR utama ($CFG_XMR_POOL) tak terjangkau; beralih ke backup ($CFG_XMR_BACKUP_POOL)."
+                STATE_SELECTED_POOL="$CFG_XMR_BACKUP_POOL"
+                STATE_POOL_STATUS="FALLBACK REACHABLE (dari $CFG_XMR_POOL)"
+                if [ "$CFG_XMR_TLS" = "auto" ]; then
+                    case "$CFG_XMR_BACKUP_POOL" in
+                        *:443|*:2443|*:3334|*:10128|*:9000) STATE_XMR_TLS_RESOLVED="1" ;;
+                        *) STATE_XMR_TLS_RESOLVED="0" ;;
+                    esac
+                fi
+            fi
+        fi
+        return 0
+    fi
+
     STATE_SELECTED_POOL="$CFG_POOL"
     _rc=0
     net_tcp_reachable "$CFG_POOL" || _rc=$?
@@ -1244,24 +1395,33 @@ auto_decide_execution_plan() {
     auto_sense_gpu
     auto_sense_net_and_tools
 
+    STATE_GPU_COMPATIBLE="1"
+    STATE_CPU_COMPATIBLE="1"
     STATE_COMPATIBLE="1"
+    STATE_ACTIVE_ENGINE="gpu"
+    STATE_FALLBACK_REASON=""
     STATE_INCOMPAT_REASONS=""
     STATE_WARN_NOTES=""
 
+    # Evaluasi dasar kelayakan CPU (XMRig static x86_64)
     if [ "$STATE_ARCH" != "x86_64" ]; then
-        STATE_COMPATIBLE="0"
-        add_blocker "Arsitektur ${STATE_ARCH} tidak didukung (SRBMiner-Multi Linux hanya x86_64)."
+        STATE_CPU_COMPATIBLE="0"
+    fi
+
+    # Evaluasi dasar kelayakan GPU (SRBMiner-Multi pearlhash)
+    if [ "$STATE_ARCH" != "x86_64" ]; then
+        STATE_GPU_COMPATIBLE="0"
+        add_blocker "Arsitektur ${STATE_ARCH} tidak didukung (SRBMiner-Multi & XMRig static hanya x86_64)."
     fi
 
     if [ "$STATE_LIBC" = "musl" ]; then
-        STATE_COMPATIBLE="0"
+        STATE_GPU_COMPATIBLE="0"
         add_blocker "C library musl${STATE_GCOMPAT_NOTE:+ (${STATE_GCOMPAT_NOTE})} — binary tertutup SRBMiner-MULTI butuh GNU glibc penuh (rawan Bus error)."
     elif [ "$STATE_LIBC" = "unknown" ]; then
-        add_warn_note "C library tidak teridentifikasi; pastikan GNU glibc tersedia."
+        add_warn_note "C library tidak teridentifikasi; pastikan GNU glibc tersedia untuk mode GPU."
     fi
 
-    # Urutan evaluasi: NVIDIA siap -> AMD dGPU siap -> NVIDIA belum berdriver -> AMD dGPU belum siap
-    # -> AMD iGPU/APU -> Intel Arc/iGPU -> WSL2 /dev/dxg -> fallback renderD* non-virtual/non-BMC -> CPU-only/Virtual
+    # Klasifikasi Topologi GPU
     if [ "$STATE_NVIDIA_SMI_GPUS" -gt 1 ]; then
         STATE_TOPOLOGY_ID="T1"
         STATE_TOPOLOGY_DESC="Multi-GPU NVIDIA (${STATE_NVIDIA_SMI_GPUS} unit siap)"
@@ -1269,7 +1429,7 @@ auto_decide_execution_plan() {
             add_warn_note "Mode NVIDIA vGPU terdeteksi; pastikan profil lisensi/komputasi CUDA diizinkan oleh hypervisor."
         fi
         if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_DEV_NVIDIA_COUNT" -gt 0 ] && [ "$STATE_NVIDIA_RW_COUNT" -eq 0 ]; then
-            STATE_COMPATIBLE="0"
+            STATE_GPU_COMPATIBLE="0"
             add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/nvidia* (cek grup video/render atau jalankan sebagai root)."
         fi
     elif [ "$STATE_NVIDIA_SMI_GPUS" -eq 1 ]; then
@@ -1279,41 +1439,41 @@ auto_decide_execution_plan() {
             add_warn_note "Mode NVIDIA vGPU terdeteksi; pastikan profil lisensi/komputasi CUDA diizinkan oleh hypervisor."
         fi
         if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_DEV_NVIDIA_COUNT" -gt 0 ] && [ "$STATE_NVIDIA_RW_COUNT" -eq 0 ]; then
-            STATE_COMPATIBLE="0"
+            STATE_GPU_COMPATIBLE="0"
             add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/nvidia* (cek grup video/render atau jalankan sebagai root)."
         fi
     elif [ "$STATE_HAS_AMD_DGPU" = "1" ] && { [ "$STATE_DEV_KFD" = "1" ] || [ "$STATE_DEV_DRI_RENDER_COUNT" -gt 0 ]; }; then
         STATE_TOPOLOGY_ID="T3"
         STATE_TOPOLOGY_DESC="GPU AMD + Device Node (OpenCL/ROCm)"
         if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_KFD_RW" = "0" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
-            STATE_COMPATIBLE="0"
+            STATE_GPU_COMPATIBLE="0"
             add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/kfd maupun /dev/dri/renderD* (tambahkan ke grup video,render atau jalankan sebagai root)."
         fi
     elif [ "$STATE_HAS_NVIDIA_PCI" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
         STATE_TOPOLOGY_DESC="GPU NVIDIA di PCI, Driver/Passthrough Belum Siap"
-        STATE_COMPATIBLE="0"
+        STATE_GPU_COMPATIBLE="0"
         add_blocker "PCI NVIDIA terdeteksi tetapi nvidia-smi / /dev/nvidia* belum aktif (pasang driver NVIDIA atau aktifkan --gpus all)."
     elif [ "$STATE_HAS_AMD_DGPU" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
         STATE_TOPOLOGY_DESC="GPU AMD di PCI, Device Node Belum Diteruskan"
-        STATE_COMPATIBLE="0"
+        STATE_GPU_COMPATIBLE="0"
         add_blocker "PCI AMD terdeteksi tetapi /dev/kfd dan /dev/dri/renderD* kosong (pasang ROCm/OpenCL atau passthrough device)."
     elif [ "$STATE_HAS_AMD_IGPU" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
         STATE_TOPOLOGY_DESC="AMD iGPU/APU Terdeteksi"
         if [ "$CFG_ALLOW_IGPU" = "1" ]; then
             if [ "$STATE_DEV_KFD" = "0" ] && [ "$STATE_DEV_DRI_RENDER_COUNT" -eq 0 ]; then
-                STATE_COMPATIBLE="0"
+                STATE_GPU_COMPATIBLE="0"
                 add_blocker "AMD iGPU/APU terdeteksi, tetapi /dev/kfd dan /dev/dri/renderD* belum tersedia."
             elif [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_KFD_RW" = "0" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
-                STATE_COMPATIBLE="0"
+                STATE_GPU_COMPATIBLE="0"
                 add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/kfd atau /dev/dri/renderD* (tambahkan ke grup video,render)."
             else
                 add_warn_note "Mode --allow-igpu aktif pada AMD iGPU/APU; performa & dukungan pearlhash terbatas."
             fi
         else
-            STATE_COMPATIBLE="0"
+            STATE_GPU_COMPATIBLE="0"
             add_blocker "Hanya AMD iGPU/APU terdeteksi (bukan dGPU); gunakan --allow-igpu jika tetap ingin mencoba."
         fi
     elif [ "$STATE_HAS_INTEL_PCI" = "1" ]; then
@@ -1325,16 +1485,16 @@ auto_decide_execution_plan() {
         fi
         if [ "$CFG_ALLOW_IGPU" = "1" ]; then
             if [ "$STATE_DEV_DRI_RENDER_COUNT" -eq 0 ]; then
-                STATE_COMPATIBLE="0"
+                STATE_GPU_COMPATIBLE="0"
                 add_blocker "GPU Intel terdeteksi, tetapi /dev/dri/renderD* tidak tersedia (cek driver i915/xe)."
             elif [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
-                STATE_COMPATIBLE="0"
+                STATE_GPU_COMPATIBLE="0"
                 add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/dri/renderD* (tambahkan ke grup video,render)."
             else
                 add_warn_note "Mode --allow-igpu/--allow-intel aktif; pastikan driver OpenCL Intel terpasang & pearlhash didukung."
             fi
         else
-            STATE_COMPATIBLE="0"
+            STATE_GPU_COMPATIBLE="0"
             if [ "$STATE_HAS_INTEL_DGPU" = "1" ]; then
                 add_blocker "GPU Intel Arc/dGPU terdeteksi; gunakan --allow-intel (atau --allow-igpu) jika ingin menguji dukungan pearlhash."
             else
@@ -1344,13 +1504,13 @@ auto_decide_execution_plan() {
     elif [ "$STATE_DEV_DXG" = "1" ]; then
         STATE_TOPOLOGY_ID="T4"
         STATE_TOPOLOGY_DESC="WSL2 / Hyper-V GPU-PV (/dev/dxg) Belum Terhubung ke CUDA/ROCm"
-        STATE_COMPATIBLE="0"
+        STATE_GPU_COMPATIBLE="0"
         add_blocker "/dev/dxg terdeteksi (WSL2/GPU-PV), tetapi nvidia-smi / driver CUDA Linux belum aktif di dalam instance."
     elif [ "$STATE_DEV_DRI_RENDER_COUNT" -gt 0 ] && [ "$STATE_HAS_VIRTUAL_GPU" = "0" ] && [ "$STATE_HAS_BMC_DISPLAY" = "0" ]; then
         STATE_TOPOLOGY_ID="T3"
         STATE_TOPOLOGY_DESC="DRI Render Node Ada (Vendor PCI Tersembunyi — butuh probe)"
         if [ "$STATE_UNPRIVILEGED" = "1" ] && [ "$STATE_RENDER_RW_COUNT" -eq 0 ]; then
-            STATE_COMPATIBLE="0"
+            STATE_GPU_COMPATIBLE="0"
             add_blocker "User '${STATE_USER}' tidak punya izin read/write ke /dev/dri/renderD* (tambahkan ke grup video,render)."
         fi
     else
@@ -1360,7 +1520,7 @@ auto_decide_execution_plan() {
         else
             STATE_TOPOLOGY_DESC="CPU-only / Display Virtual (${STATE_ENV_TYPE})"
         fi
-        STATE_COMPATIBLE="0"
+        STATE_GPU_COMPATIBLE="0"
         add_blocker "Tidak ada GPU fisik NVIDIA/AMD siap pakai untuk algoritma GPU pearlhash."
     fi
 
@@ -1373,15 +1533,70 @@ auto_decide_execution_plan() {
         fi
     fi
 
+    # Keputusan engine aktif (GPU vs auto-fallback CPU XMR)
+    if [ "$CFG_ENGINE" = "cpu" ]; then
+        STATE_ACTIVE_ENGINE="cpu"
+        STATE_INCOMPAT_REASONS=""
+        STATE_TOPOLOGY_ID="T6"
+        STATE_TOPOLOGY_DESC="Mode CPU Dipaksa (--engine cpu / Monero XMR)"
+        if [ "$STATE_CPU_COMPATIBLE" = "1" ]; then
+            STATE_COMPATIBLE="1"
+        else
+            STATE_COMPATIBLE="0"
+            add_blocker "Arsitektur ${STATE_ARCH} tidak didukung untuk XMRig Linux static (x86_64)."
+        fi
+    elif [ "$CFG_ENGINE" = "gpu" ]; then
+        STATE_ACTIVE_ENGINE="gpu"
+        STATE_COMPATIBLE="$STATE_GPU_COMPATIBLE"
+    else
+        # auto
+        if [ "$STATE_GPU_COMPATIBLE" = "1" ]; then
+            STATE_ACTIVE_ENGINE="gpu"
+            STATE_COMPATIBLE="1"
+        elif [ "$CFG_AUTO_CPU_FALLBACK" = "1" ] && [ "$STATE_CPU_COMPATIBLE" = "1" ]; then
+            STATE_ACTIVE_ENGINE="cpu"
+            STATE_COMPATIBLE="1"
+            STATE_FALLBACK_REASON="$(printf '%s' "$STATE_INCOMPAT_REASONS" | tr '\n' '; ' | sed 's/; $//')"
+            STATE_INCOMPAT_REASONS=""
+            STATE_TOPOLOGY_ID="T6"
+            STATE_TOPOLOGY_DESC="Auto-Fallback CPU Mode (Monero XMR / RandomX)"
+            add_warn_note "GPU tidak kompatibel (${STATE_FALLBACK_REASON}); otomatis beralih ke mode CPU (XMR)."
+            if [ "$STATE_LIBC" = "musl" ]; then
+                add_warn_note "Sistem menggunakan musl libc; XMRig static binary (linux-static-x64) tetap dipakai untuk kompatibilitas."
+            fi
+        else
+            STATE_ACTIVE_ENGINE="gpu"
+            STATE_COMPATIBLE="0"
+        fi
+    fi
+
+    # Peringatan spesifik mode CPU RandomX
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        if [ "$STATE_MEM_AVAIL_MB" -gt 0 ] && [ "$STATE_MEM_AVAIL_MB" -lt 2300 ]; then
+            add_warn_note "RAM bebas < 2.3 GiB (${STATE_MEM_AVAIL_MB} MiB); RandomX otomatis beralih ke light mode (hashrate lebih rendah, aman dari OOM)."
+        fi
+        if [ "$STATE_CPU_FLAGS" != "none" ]; then
+            case " $STATE_CPU_FLAGS " in
+                *" aes "*) ;;
+                *) add_warn_note "CPU flag 'aes' tidak terdeteksi; performa RandomX akan jauh lebih rendah." ;;
+            esac
+        fi
+        if [ "$STATE_UNPRIVILEGED" = "1" ]; then
+            add_warn_note "User non-root ('${STATE_USER}'); optimasi MSR mod & sysctl hugepages dilewati otomatis."
+        fi
+    fi
+
     if [ "$STATE_HAS_EGPU" = "1" ]; then
         add_warn_note "Perangkat PCIe terdeteksi bersifat removable/untrusted (kemungkinan eGPU Thunderbolt/USB4)."
     fi
 
     auto_choose_install_dir
     _inst_mb="$(dir_avail_mb "$STATE_INSTALL_DIR")"
-    if [ "$_inst_mb" -lt 150 ]; then
+    _min_disk=150
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then _min_disk=50; fi
+    if [ "$_inst_mb" -lt "$_min_disk" ]; then
         STATE_COMPATIBLE="0"
-        add_blocker "Ruang disk di ${STATE_INSTALL_DIR} kurang (${_inst_mb} MiB, minimal 150 MiB)."
+        add_blocker "Ruang disk di ${STATE_INSTALL_DIR} kurang (${_inst_mb} MiB, minimal ${_min_disk} MiB)."
     elif [ "$_inst_mb" -lt 512 ]; then
         add_warn_note "Ruang disk di ${STATE_INSTALL_DIR} mulai sempit (${_inst_mb} MiB bebas)."
     fi
@@ -1397,7 +1612,19 @@ auto_decide_execution_plan() {
         add_warn_note "Limit memori container (cgroup) kecil: ${STATE_CGROUP_LIMIT_MB} MiB."
     fi
 
-    STATE_SELECTED_POOL="$CFG_POOL"
+    # Hitung thread XMRig
+    if [ "$CFG_XMR_THREADS" -gt 0 ]; then
+        STATE_XMR_THREADS_RESOLVED="$CFG_XMR_THREADS"
+    else
+        STATE_XMR_THREADS_RESOLVED="auto (hint=${CFG_XMR_MAX_HINT}%)"
+    fi
+
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        STATE_SELECTED_POOL="$CFG_XMR_POOL"
+    else
+        STATE_SELECTED_POOL="$CFG_POOL"
+    fi
+
     if [ "$CFG_ACTION" = "plan" ] || [ "$CFG_ACTION" = "check" ] || [ "$STATE_COMPATIBLE" = "1" ]; then
         auto_decide_pool
     else
@@ -1422,12 +1649,28 @@ auto_decide_execution_plan() {
 auto_print_plan() {
     _verdict="\033[1;31mTIDAK KOMPATIBEL (STOP)\033[0m"
     if [ "$STATE_COMPATIBLE" = "1" ]; then
-        _verdict="\033[1;32mKOMPATIBEL (LANJUT)\033[0m"
+        if [ "$STATE_ACTIVE_ENGINE" = "cpu" ] && [ -n "$STATE_FALLBACK_REASON" ]; then
+            _verdict="\033[1;33mKOMPATIBEL VIA FALLBACK CPU (XMR)\033[0m"
+        elif [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+            _verdict="\033[1;32mKOMPATIBEL — CPU MODE (XMR)\033[0m"
+        else
+            _verdict="\033[1;32mKOMPATIBEL — GPU MODE (PRL)\033[0m"
+        fi
     fi
-    _wdisplay="${CFG_WALLET} (${STATE_WALLET_SOURCE})"
-    if [ -n "$CFG_NOCK_ADDR" ]; then
-        _wdisplay="${CFG_WALLET}+${CFG_NOCK_ADDR} (${STATE_WALLET_SOURCE})"
+
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        _wdisplay="${CFG_XMR_WALLET} (${STATE_XMR_WALLET_SOURCE})"
+        _miner_label="XMRig v${CFG_XMRIG_VER} (rx/0 - Monero XMR)"
+        _mode_label="threads=${STATE_XMR_THREADS_RESOLVED} | tls=${STATE_XMR_TLS_RESOLVED}"
+    else
+        _wdisplay="${CFG_WALLET} (${STATE_WALLET_SOURCE})"
+        if [ -n "$CFG_NOCK_ADDR" ]; then
+            _wdisplay="${CFG_WALLET}+${CFG_NOCK_ADDR} (${STATE_WALLET_SOURCE})"
+        fi
+        _miner_label="SRBMiner-Multi v${CFG_MINER_VER} (pearlhash - Pearl PRL)"
+        _mode_label="$CFG_MODE"
     fi
+
     _kfd_rw_lbl=""
     if [ "$STATE_DEV_KFD" = "1" ]; then
         if [ "$STATE_KFD_RW" = "1" ]; then _kfd_rw_lbl=" (rw)"; else _kfd_rw_lbl=" (no-rw)"; fi
@@ -1435,9 +1678,10 @@ auto_print_plan() {
 
     _rule="──────────────────────────────────────────────────────────────────────────"
     printf '\n\033[1;34m%s\033[0m\n' "$_rule" >&2
-    printf '  \033[1mAutonomous Miner Engine Plan\033[0m (v%s)\n' "$SCRIPT_VERSION" >&2
+    printf '  \033[1mAutonomous Hybrid Miner Engine Plan\033[0m (v%s)\n' "$SCRIPT_VERSION" >&2
     printf '\033[1;34m%s\033[0m\n' "$_rule" >&2
     printf '  Topology     : \033[1;36m[%s]\033[0m %s\n' "$STATE_TOPOLOGY_ID" "$STATE_TOPOLOGY_DESC" >&2
+    printf '  Engine Aktif : \033[1m%s\033[0m (diminta=%s, cpu-fallback=%s)\n' "$STATE_ACTIVE_ENGINE" "$CFG_ENGINE" "$CFG_AUTO_CPU_FALLBACK" >&2
     printf '  Verdict      : %b\n' "$_verdict" >&2
 
     if [ -n "$STATE_INCOMPAT_REASONS" ]; then
@@ -1528,14 +1772,27 @@ auto_print_plan() {
     printf '  Tools Ada    : %s\n' "$STATE_TOOLS_AVAIL" >&2
     printf '  Tools Kurang : %s\n' "$STATE_TOOLS_MISS" >&2
     printf '  Install Dir  : %s (%s)\n' "$STATE_INSTALL_DIR" "$STATE_INSTALL_SOURCE" >&2
-    printf '  Miner        : SRBMiner-Multi v%s (pearlhash)\n' "$CFG_MINER_VER" >&2
+    printf '  Miner        : %s\n' "$_miner_label" >&2
     printf '  Pool         : %s (%s)\n' "$STATE_SELECTED_POOL" "$STATE_POOL_STATUS" >&2
-    printf '  Mode/Worker  : %s | worker=%s | watchdog=%s | auto-deps=%s\n' "$CFG_MODE" "$CFG_WORKER" "$CFG_WATCHDOG" "$CFG_AUTO_DEPS" >&2
+    printf '  Mode/Worker  : %s | worker=%s | watchdog=%s | auto-deps=%s\n' "$_mode_label" "$CFG_WORKER" "$CFG_WATCHDOG" "$CFG_AUTO_DEPS" >&2
     printf '  Wallet       : %s\n' "$_wdisplay" >&2
     printf '\033[1;34m%s\033[0m\n' "$_rule" >&2
 }
 
 validate_wallet_and_mode() {
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        [ -n "$CFG_XMR_WALLET" ] || die "Alamat wallet XMR kosong."
+        case "$CFG_XMR_WALLET" in
+            4*|8*) ;;
+            *) die "Format alamat wallet Monero (XMR) harus berawalan 4... atau 8...: $CFG_XMR_WALLET" ;;
+        esac
+        case "$CFG_XMR_WALLET" in
+            *[!A-Za-z0-9]*) die "Alamat wallet XMR mengandung karakter tidak valid: $CFG_XMR_WALLET" ;;
+        esac
+        STATE_FULL_WALLET="$CFG_XMR_WALLET"
+        return 0
+    fi
+
     case "$CFG_WALLET" in
         pps:*)  CFG_MODE="pps";  CFG_WALLET="${CFG_WALLET#pps:}" ;;
         solo:*) CFG_MODE="solo"; CFG_WALLET="${CFG_WALLET#solo:}" ;;
@@ -1583,9 +1840,11 @@ pkg_install_minimal_deps() {
     if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then _need="${_need} curl"; fi
     if ! command -v tar >/dev/null 2>&1; then _need="${_need} tar"; fi
     if ! command -v gzip >/dev/null 2>&1; then _need="${_need} gzip"; fi
-    if ! command -v lspci >/dev/null 2>&1; then _need="${_need} pciutils"; fi
-    if [ "$STATE_HAS_AMD_PCI" = "1" ] && ! command -v clinfo >/dev/null 2>&1; then
-        _need="${_need} clinfo"
+    if [ "$STATE_ACTIVE_ENGINE" = "gpu" ]; then
+        if ! command -v lspci >/dev/null 2>&1; then _need="${_need} pciutils"; fi
+        if [ "$STATE_HAS_AMD_PCI" = "1" ] && ! command -v clinfo >/dev/null 2>&1; then
+            _need="${_need} clinfo"
+        fi
     fi
     if [ -z "$_need" ]; then return 0; fi
 
@@ -1615,6 +1874,7 @@ pkg_install_minimal_deps() {
 
 archive_verify_tgz() {
     _arch_file="$1"
+    _expected_sha="${2:-}"
     [ -s "$_arch_file" ] || return 1
 
     if command -v file >/dev/null 2>&1; then
@@ -1632,11 +1892,11 @@ archive_verify_tgz() {
         fi
     fi
 
-    if [ -n "$CFG_MINER_SHA256" ]; then
-        command -v sha256sum >/dev/null 2>&1 || die "sha256sum tidak tersedia untuk verifikasi --sha256."
+    if [ -n "$_expected_sha" ]; then
+        command -v sha256sum >/dev/null 2>&1 || die "sha256sum tidak tersedia untuk verifikasi SHA-256."
         _actual="$(sha256sum "$_arch_file" | awk '{print $1}')"
-        if [ "$_actual" != "$CFG_MINER_SHA256" ]; then
-            die "Checksum SHA-256 tidak cocok! Diharapkan: $CFG_MINER_SHA256 | Aktual: $_actual"
+        if [ "$_actual" != "$_expected_sha" ]; then
+            die "Checksum SHA-256 tidak cocok! Diharapkan: $_expected_sha | Aktual: $_actual"
         fi
         log_ok "Checksum SHA-256 cocok."
     fi
@@ -1656,6 +1916,36 @@ miner_provision_binary() {
     dir_probe_exec_write "$STATE_INSTALL_DIR" || die "Direktori '$STATE_INSTALL_DIR' tidak bisa ditulis atau di-mount noexec."
 
     _mb="$(dir_avail_mb "$STATE_INSTALL_DIR")"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        [ "$_mb" -ge 50 ] || die "Ruang disk di '$STATE_INSTALL_DIR' kurang (${_mb} MiB, butuh >=50 MiB)."
+        if [ -x "$STATE_XMRIG_BIN" ]; then
+            log_ok "Binary XMRig sudah tersedia: $STATE_XMRIG_BIN"
+            return 0
+        fi
+        if [ -s "$STATE_XMRIG_ARCHIVE" ] && archive_verify_tgz "$STATE_XMRIG_ARCHIVE" "$CFG_XMRIG_SHA256"; then
+            log_info "Menggunakan arsip lokal XMRig yang valid: $STATE_XMRIG_ARCHIVE"
+        else
+            rm -f "$STATE_XMRIG_ARCHIVE" 2>/dev/null || true
+            log_info "Mengunduh XMRig v${CFG_XMRIG_VER}: $STATE_XMRIG_URL_RESOLVED"
+            net_download "$STATE_XMRIG_URL_RESOLVED" "$STATE_XMRIG_ARCHIVE" || die "Gagal mengunduh arsip XMRig dari $STATE_XMRIG_URL_RESOLVED"
+            if ! archive_verify_tgz "$STATE_XMRIG_ARCHIVE" "$CFG_XMRIG_SHA256"; then
+                rm -f "$STATE_XMRIG_ARCHIVE" 2>/dev/null || true
+                die "Unduhan XMRig gagal verifikasi arsip tar.gz."
+            fi
+        fi
+        log_info "Mengekstrak arsip XMRig ke $STATE_INSTALL_DIR ..."
+        tar -xzf "$STATE_XMRIG_ARCHIVE" -C "$STATE_INSTALL_DIR" || die "Gagal mengekstrak $STATE_XMRIG_ARCHIVE"
+        if [ ! -f "$STATE_XMRIG_BIN" ]; then
+            _found="$(find "$STATE_INSTALL_DIR" -maxdepth 3 -name 'xmrig' -type f 2>/dev/null | head -n 1 || true)"
+            [ -n "$_found" ] || die "Binary xmrig tidak ditemukan di $STATE_INSTALL_DIR."
+            STATE_XMRIG_BIN="$_found"
+            STATE_XMRIG_DIR="$(dirname "$_found")"
+        fi
+        chmod +x "$STATE_XMRIG_BIN"
+        log_ok "XMRig siap: $STATE_XMRIG_BIN"
+        return 0
+    fi
+
     [ "$_mb" -ge 150 ] || die "Ruang disk di '$STATE_INSTALL_DIR' kurang (${_mb} MiB, butuh >=150 MiB)."
 
     if [ -x "$STATE_MINER_BIN" ]; then
@@ -1663,13 +1953,13 @@ miner_provision_binary() {
         return 0
     fi
 
-    if [ -s "$STATE_MINER_ARCHIVE" ] && archive_verify_tgz "$STATE_MINER_ARCHIVE"; then
+    if [ -s "$STATE_MINER_ARCHIVE" ] && archive_verify_tgz "$STATE_MINER_ARCHIVE" "$CFG_MINER_SHA256"; then
         log_info "Menggunakan arsip lokal yang valid: $STATE_MINER_ARCHIVE"
     else
         rm -f "$STATE_MINER_ARCHIVE" 2>/dev/null || true
         log_info "Mengunduh SRBMiner-Multi v${CFG_MINER_VER}: $STATE_MINER_URL_RESOLVED"
         net_download "$STATE_MINER_URL_RESOLVED" "$STATE_MINER_ARCHIVE" || die "Gagal mengunduh arsip dari $STATE_MINER_URL_RESOLVED"
-        if ! archive_verify_tgz "$STATE_MINER_ARCHIVE"; then
+        if ! archive_verify_tgz "$STATE_MINER_ARCHIVE" "$CFG_MINER_SHA256"; then
             rm -f "$STATE_MINER_ARCHIVE" 2>/dev/null || true
             die "Unduhan gagal verifikasi arsip tar.gz."
         fi
@@ -1688,9 +1978,36 @@ miner_provision_binary() {
     log_ok "SRBMiner-MULTI siap: $STATE_MINER_BIN"
 }
 
+cpu_optimize_hugepages() {
+    if [ "$STATE_ACTIVE_ENGINE" != "cpu" ]; then return 0; fi
+    if [ "$CFG_XMR_HUGEPAGES" = "0" ]; then return 0; fi
+    if [ "$STATE_UNPRIVILEGED" != "0" ]; then return 0; fi
+    if ! command -v sysctl >/dev/null 2>&1; then return 0; fi
+    if [ "$STATE_MEM_AVAIL_MB" -gt 0 ] && [ "$STATE_MEM_AVAIL_MB" -lt 2600 ]; then return 0; fi
+
+    _cur_hp="$(sysctl -n vm.nr_hugepages 2>/dev/null || printf '0')"
+    if is_uint "$_cur_hp" && [ "$_cur_hp" -lt 1168 ]; then
+        log_info "Mengaktifkan vm.nr_hugepages=1280 untuk performa RandomX..."
+        sysctl -w vm.nr_hugepages=1280 >/dev/null 2>&1 || log_warn "Gagal mengatur vm.nr_hugepages (diabaikan)."
+    fi
+}
+
 miner_probe_devices() {
     _probe_out="${STATE_RUNTIME_DIR}/srb_probe_$$.log"
     register_cleanup "$_probe_out"
+
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        log_info "Memvalidasi binary XMRig (--version)..."
+        _rc=0
+        "$STATE_XMRIG_BIN" --version > "$_probe_out" 2>&1 || _rc=$?
+        if [ "$_rc" -ge 128 ] || [ "$_rc" -ne 0 ]; then
+            cat "$_probe_out" >&2 2>/dev/null || true
+            die "XMRig gagal dieksekusi (exit=$_rc)."
+        fi
+        log_ok "Probe XMRig lolos:"
+        sed 's/^/  | /' "$_probe_out" >&2 | head -n 6
+        return 0
+    fi
 
     log_info "Memvalidasi binary & GPU dengan --list-devices..."
     _rc=0
@@ -1712,6 +2029,18 @@ miner_probe_devices() {
 
     if grep -qiE 'no gpu|0 gpu|no devices|no opencl platforms|cuda driver version is insufficient' "$_probe_out" 2>/dev/null || [ "$_gpu_hits" -eq 0 ]; then
         cat "$_probe_out" >&2 2>/dev/null || true
+        if [ "$CFG_ENGINE" = "auto" ] && [ "$CFG_AUTO_CPU_FALLBACK" = "1" ] && [ "$STATE_CPU_COMPATIBLE" = "1" ]; then
+            log_warn "Tidak ada GPU yang didukung oleh SRBMiner-MULTI; otomatis fallback ke mode CPU (XMR)..."
+            STATE_ACTIVE_ENGINE="cpu"
+            STATE_FALLBACK_REASON="SRBMiner-MULTI --list-devices tidak menemukan GPU kompatibel"
+            STATE_TOPOLOGY_ID="T6"
+            STATE_TOPOLOGY_DESC="Auto-Fallback CPU Mode (Monero XMR / RandomX)"
+            validate_wallet_and_mode
+            auto_decide_pool
+            miner_provision_binary
+            miner_probe_devices
+            return 0
+        fi
         die "Tidak ada GPU yang didukung terdeteksi oleh SRBMiner-MULTI."
     fi
 
@@ -1800,7 +2129,7 @@ proc_match_miner_pids() {
         if [ "$STATE_UNPRIVILEGED" = "1" ] && [ ! -O "$_pd" ]; then continue; fi
         _cmd="$(tr '\000' ' ' < "${_pd}/cmdline" 2>/dev/null || true) "
         case "$_cmd" in
-            *"SRBMiner-MULTI"*" --worker ${_wk} "*)
+            *"SRBMiner-MULTI"*" --worker ${_wk} "*|*"xmrig"*" -p ${_wk} "*)
                 if proc_is_pid_alive "$_cpid"; then printf '%s\n' "$_cpid"; fi ;;
         esac
     done
@@ -1846,7 +2175,7 @@ proc_stop_worker() {
     _ms="$(proc_match_miner_pids "$STATE_WORKER_SAFE" | tr '\n' ' ' || true)"
     if [ -n "$_ms" ]; then _m_targets="$_m_targets $_ms"; fi
     if [ -n "$_m_targets" ]; then
-        log_info "Menghentikan SRBMiner-MULTI untuk worker '${STATE_WORKER_SAFE}'..."
+        log_info "Menghentikan miner untuk worker '${STATE_WORKER_SAFE}'..."
         proc_terminate_pids "$_m_targets" || _rc=1
     fi
     for _rdir in "$STATE_RUNTIME_DIR" /tmp; do
@@ -1856,8 +2185,31 @@ proc_stop_worker() {
 }
 
 miner_write_runner() {
-    log_info "Membuat runner script: $STATE_RUNNER_SCRIPT"
-    cat << RUNNER > "$STATE_RUNNER_SCRIPT"
+    log_info "Membuat runner script (${STATE_ACTIVE_ENGINE}): $STATE_RUNNER_SCRIPT"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        _tls_flag=""
+        if [ "$STATE_XMR_TLS_RESOLVED" = "1" ]; then _tls_flag="  --tls \\"; fi
+        _thr_flag=""
+        if [ "$CFG_XMR_THREADS" -gt 0 ]; then
+            _thr_flag="  --threads=${CFG_XMR_THREADS} \\"
+        else
+            _thr_flag="  --cpu-max-threads-hint=${CFG_XMR_MAX_HINT} \\"
+        fi
+        cat << RUNNER > "$STATE_RUNNER_SCRIPT"
+#!/bin/sh
+cd '${STATE_XMRIG_DIR}' || exit 1
+exec '${STATE_XMRIG_BIN}' \\
+  -o '${STATE_SELECTED_POOL}' \\
+  -u '${STATE_FULL_WALLET}' \\
+  -p '${STATE_WORKER_SAFE}' \\
+  -a rx/0 \\
+  --donate-level=${CFG_XMR_DONATE} \\
+RUNNER
+        if [ -n "$_tls_flag" ]; then printf '%s\n' "$_tls_flag" >> "$STATE_RUNNER_SCRIPT"; fi
+        printf '%s\n' "$_thr_flag" >> "$STATE_RUNNER_SCRIPT"
+        printf '  --no-color\n' >> "$STATE_RUNNER_SCRIPT"
+    else
+        cat << RUNNER > "$STATE_RUNNER_SCRIPT"
 #!/bin/sh
 cd '${STATE_MINER_DIR}' || exit 1
 exec '${STATE_MINER_BIN}' \\
@@ -1866,18 +2218,22 @@ exec '${STATE_MINER_BIN}' \\
   --wallet '${STATE_FULL_WALLET}' \\
   --worker '${STATE_WORKER_SAFE}'
 RUNNER
+    fi
     chmod +x "$STATE_RUNNER_SCRIPT"
 }
 
 miner_start() {
     mkdir -p "$(dirname "$CFG_LOG_FILE")" "$(dirname "$CFG_ERR_LOG")" 2>/dev/null || true
+    _label="SRBMiner-MULTI"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then _label="XMRig (XMR CPU)"; fi
+
     if [ "$CFG_FOREGROUND" = "1" ]; then
-        log_info "Menjalankan SRBMiner-MULTI di foreground (Ctrl+C untuk berhenti)..."
+        log_info "Menjalankan ${_label} di foreground (Ctrl+C untuk berhenti)..."
         manifest_write
         exec /bin/sh "$STATE_RUNNER_SCRIPT"
     fi
 
-    log_info "Menjalankan SRBMiner-MULTI di background (log: $CFG_LOG_FILE)..."
+    log_info "Menjalankan ${_label} di background (log: $CFG_LOG_FILE)..."
     nohup /bin/sh "$STATE_RUNNER_SCRIPT" > "$CFG_LOG_FILE" 2>&1 &
     STATE_MINER_PID=$!
     printf '%s\n' "$STATE_MINER_PID" > "$CFG_PID_FILE"
@@ -1902,11 +2258,20 @@ test_verify_runtime() {
         _t=$((_t + 1))
     done
 
-    if grep -qiE 'Bus error|Segmentation fault|Exec format error|not found|Permission denied|No devices found|No GPU|0 GPU|No OpenCL platforms|CUDA driver version is insufficient' "$CFG_LOG_FILE" 2>/dev/null; then
-        log_err "Error fatal terdeteksi di log ($CFG_LOG_FILE):"
-        tail -n 30 "$CFG_LOG_FILE" >&2 2>/dev/null || true
-        proc_stop_worker || true
-        exit 1
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        if grep -qiE 'Bus error|Segmentation fault|Exec format error|not found|Permission denied|no active pools|invalid wallet|banned' "$CFG_LOG_FILE" 2>/dev/null; then
+            log_err "Error fatal terdeteksi di log XMRig ($CFG_LOG_FILE):"
+            tail -n 30 "$CFG_LOG_FILE" >&2 2>/dev/null || true
+            proc_stop_worker || true
+            exit 1
+        fi
+    else
+        if grep -qiE 'Bus error|Segmentation fault|Exec format error|not found|Permission denied|No devices found|No GPU|0 GPU|No OpenCL platforms|CUDA driver version is insufficient' "$CFG_LOG_FILE" 2>/dev/null; then
+            log_err "Error fatal terdeteksi di log ($CFG_LOG_FILE):"
+            tail -n 30 "$CFG_LOG_FILE" >&2 2>/dev/null || true
+            proc_stop_worker || true
+            exit 1
+        fi
     fi
 
     STATE_SELFTEST_STATUS="RUNNING (PID ${STATE_MINER_PID} stabil >=6s)"
@@ -1967,8 +2332,11 @@ WDSCRIPT
 
 # [6] Manifest, Status & Stop Lifecycle
 manifest_write() {
+    _m_bin="$STATE_MINER_BIN"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then _m_bin="$STATE_XMRIG_BIN"; fi
     cat << MANIFEST > "$STATE_MANIFEST_FILE"
 MANIFEST_VERSION="${SCRIPT_VERSION}"
+MANIFEST_ENGINE="${STATE_ACTIVE_ENGINE}"
 MANIFEST_TOPOLOGY="${STATE_TOPOLOGY_ID}"
 MANIFEST_OS="${STATE_OS_NAME}"
 MANIFEST_LIBC="${STATE_LIBC}"
@@ -1980,7 +2348,7 @@ MANIFEST_MODE="${CFG_MODE}"
 MANIFEST_POOL="${STATE_SELECTED_POOL}"
 MANIFEST_WALLET="${STATE_FULL_WALLET}"
 MANIFEST_INSTALL_DIR="${STATE_INSTALL_DIR}"
-MANIFEST_MINER_BIN="${STATE_MINER_BIN}"
+MANIFEST_MINER_BIN="${_m_bin}"
 MANIFEST_RUNNER="${STATE_RUNNER_SCRIPT}"
 MANIFEST_LOG="${CFG_LOG_FILE}"
 MANIFEST_ERR_LOG="${CFG_ERR_LOG}"
@@ -1995,16 +2363,25 @@ print_ready_banner() {
         _wd_label="ACTIVE (PID $STATE_WATCHDOG_PID)"
     fi
     _rule="──────────────────────────────────────────────────────────────────────────"
+    if [ "$STATE_ACTIVE_ENGINE" = "cpu" ]; then
+        _title="Monero (XMR) CPU Miner Running"
+        _bin_show="$STATE_XMRIG_BIN"
+        _mode_show="cpu/rx0 | threads=${STATE_XMR_THREADS_RESOLVED} | tls=${STATE_XMR_TLS_RESOLVED}"
+    else
+        _title="Pearl (PRL) GPU Miner Running"
+        _bin_show="$STATE_MINER_BIN"
+        _mode_show="$CFG_MODE"
+    fi
 
     printf '\n\033[1;36m%s\033[0m\n' "$_rule"
-    printf '  \033[1mPearl GPU Miner Running\033[0m (v%s)\n' "$SCRIPT_VERSION"
+    printf '  \033[1m%s\033[0m (v%s)\n' "$_title" "$SCRIPT_VERSION"
     printf '\033[1;36m%s\033[0m\n' "$_rule"
     printf '  Topology     : [%s] %s\n' "$STATE_TOPOLOGY_ID" "$STATE_TOPOLOGY_DESC"
     printf '  Miner PID    : \033[1;32mRUNNING\033[0m (PID %s) | Worker: %s\n' "$STATE_MINER_PID" "$STATE_WORKER_SAFE"
     printf '  Watchdog     : %s\n' "$_wd_label"
     printf '  Pool         : %s (%s)\n' "$STATE_SELECTED_POOL" "$STATE_POOL_STATUS"
-    printf '  Mode/Wallet  : %s | %s\n' "$CFG_MODE" "$STATE_FULL_WALLET"
-    printf '  Binary       : %s\n' "$STATE_MINER_BIN"
+    printf '  Mode/Wallet  : %s | %s\n' "$_mode_show" "$STATE_FULL_WALLET"
+    printf '  Binary       : %s\n' "$_bin_show"
     printf '  Runner       : %s\n' "$STATE_RUNNER_SCRIPT"
     printf '  Self-test    : %s\n' "$STATE_SELFTEST_STATUS"
     printf '  Log Miner    : %s\n' "$CFG_LOG_FILE"
@@ -2024,8 +2401,12 @@ cmd_status() {
             _seen="$_seen $_pf"
             _wk="${_pf##*srbminer_}"
             _wk="${_wk%.pid}"
+            _eng="unknown"
+            if [ -f "${_rdir}/miner_manifest_${_wk}.env" ]; then
+                _eng="$(grep -m1 '^MANIFEST_ENGINE=' "${_rdir}/miner_manifest_${_wk}.env" 2>/dev/null | cut -d= -f2 | tr -d '"' || printf 'unknown')"
+            fi
             if _mp="$(proc_read_alive_pid "$_pf")"; then
-                log_ok "MINER RUNNING worker=${_wk} (PID $_mp, UID $(proc_pid_owner_uid "$_mp" || printf '?'))"
+                log_ok "MINER RUNNING worker=${_wk} engine=${_eng} (PID $_mp, UID $(proc_pid_owner_uid "$_mp" || printf '?'))"
                 _any=1
             fi
         done
@@ -2127,6 +2508,7 @@ cmd_run() {
     validate_wallet_and_mode
     pkg_install_minimal_deps
     miner_provision_binary
+    cpu_optimize_hugepages
     miner_probe_devices
     proc_stop_worker || die "Gagal membersihkan proses lama worker '${STATE_WORKER_SAFE}'."
     miner_write_runner
